@@ -143,7 +143,7 @@ fn main() {
             state ^= state << 5;
             *sample = (state as f32 / u32::MAX as f32 - 0.5) * 0.4;
         }
-        let out = process(&mut dsp, &params, &mut input);
+        let out = process(&mut dsp, &params, &input);
         let finite = out.iter().all(|v| v.is_finite());
         let peak = out.iter().fold(0.0f32, |m, v| m.max(v.abs()));
         let ok = finite && peak < 1.0;

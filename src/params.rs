@@ -96,7 +96,7 @@ fn db_param(name: &str, default: f32, min: f32, max: f32) -> FloatParam {
         .with_smoother(SmoothingStyle::Linear(20.0))
         .with_step_size(0.1)
         .with_unit(" dB")
-        .with_value_to_string(Arc::new(|v| db_text(v)))
+        .with_value_to_string(Arc::new(db_text))
         .with_string_to_value(Arc::new(|s| {
             s.trim().trim_end_matches("dB").trim().parse::<f32>().ok()
         }))
@@ -114,7 +114,7 @@ fn ms_param(name: &str, default: f32, min: f32, max: f32, skew: f32) -> FloatPar
     )
     .with_step_size(0.01)
     .with_unit(" ms")
-    .with_value_to_string(Arc::new(|v| ms_text(v)))
+    .with_value_to_string(Arc::new(ms_text))
     .with_string_to_value(Arc::new(|s| {
         s.trim().trim_end_matches("ms").trim().parse::<f32>().ok()
     }))
@@ -132,7 +132,7 @@ impl Default for LupitParams {
             )
             .with_step_size(0.1)
             .with_unit(":1")
-            .with_value_to_string(Arc::new(|v| ratio_text(v))),
+            .with_value_to_string(Arc::new(ratio_text)),
             s1_attack: ms_param("Stage 1 Attack", 1.5, 0.1, 30.0, 0.24),
             s1_release: ms_param("Stage 1 Release", 80.0, 10.0, 500.0, 0.33),
 
@@ -145,7 +145,7 @@ impl Default for LupitParams {
             )
             .with_step_size(0.1)
             .with_unit(":1")
-            .with_value_to_string(Arc::new(|v| ratio_text(v))),
+            .with_value_to_string(Arc::new(ratio_text)),
             s2_attack: ms_param("Stage 2 Attack", 4.0, 0.5, 50.0, 0.29),
             s2_release: ms_param("Stage 2 Release", 160.0, 20.0, 800.0, 0.35),
 
@@ -162,7 +162,7 @@ impl Default for LupitParams {
             )
             .with_step_size(1.0)
             .with_unit(" Hz")
-            .with_value_to_string(Arc::new(|v| hz_text(v))),
+            .with_value_to_string(Arc::new(hz_text)),
 
             sc_hpf_on: BoolParam::new("Detector HPF On", true),
             stereo_link: BoolParam::new("Stereo Link", true),
