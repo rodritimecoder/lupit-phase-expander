@@ -1,117 +1,81 @@
-name: Multi-Platform Build & Release
+name: Build
 
 on:
   push:
-    tags:
-      - 'v*'
-    branches:
-      - main
+    branches: [main]
+    tags: ['v*']
   pull_request:
-    branches:
-      - main
+    branches: [main]
   workflow_dispatch:
 
 jobs:
   build:
-    name: Build on ${{ matrix.os }}
+    name: ${{ matrix.platform }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: windows-latest
-            platform_name: Windows-x64
-            vst3_path: build/LupitPhaseExpander_artefacts/Release/VST3/LupitPhaseExpander.vst3
-            standalone_path: build/LupitPhaseExpander_artefacts/Release/Standalone/LupitPhaseExpander.exe
-            archive_ext: zip
-          - os: macos-14
-            platform_name: macOS-AppleSilicon-arm64
-            vst3_path: build/LupitPhaseExpander_artefacts/Release/VST3/LupitPhaseExpander.vst3
-            standalone_path: build/LupitPhaseExpander_artefacts/Release/Standalone/LupitPhaseExpander.app
-            archive_ext: zip
           - os: ubuntu-latest
-            platform_name: Linux-x86_64
-            vst3_path: build/LupitPhaseExpander_artefacts/Release/VST3/LupitPhaseExpander.vst3
-            standalone_path: build/LupitPhaseExpander_artefacts/Release/Standalone/LupitPhaseExpander
-            archive_ext: tar.gz
+            platform: linux-x86_64
+            archive: tar.gz
+          - os: macos-14
+            platform: macos-arm64
+            archive: tar.gz
+          - os: windows-latest
+            platform: windows-x86_64
+            archive: zip
 
     steps:
-      - name: Checkout Code
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      # Linux-specific GUI and audio dependencies
-      - name: Install Linux Dependencies
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Linux GUI dependencies
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            libasound2-dev \
-            libx11-dev \
-            libxinerama-dev \
-            libxext-dev \
-            libxrandr-dev \
-            libxcursor-dev \
-            libfreetype6-dev \
-            libgl1-mesa-dev
+            libasound2-dev libx11-dev libxcursor-dev libxrandr-dev libxinerama-dev \
+            libxi-dev libxkbcommon-dev libgl1-mesa-dev
 
-      # Configure CMake
-      - name: Configure CMake (Windows/Linux)
-        if: runner.os != 'macOS'
-        run: |
-          cmake -B build -DCMAKE_BUILD_TYPE=Release
+      - name: Install bundler
+        run: cargo install cargo-nice-plug --locked
 
-      - name: Select Xcode (macOS)
-        if: runner.os == 'macOS'
-        run: |
-          sudo xcode-select -s /Applications/Xcode_15.4.app/Contents/Developer || true
+      - name: Test
+        run: cargo test --release --all-targets
 
-      - name: Configure CMake (macOS Apple Silicon arm64)
-        if: runner.os == 'macOS'
-        run: |
-          cmake -B build -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_OSX_DEPLOYMENT_TARGET="11.0" \
-            -DCMAKE_OSX_ARCHITECTURES="arm64" \
-            -DCMAKE_CXX_FLAGS="-Wno-deprecated-declarations -Wno-error=deprecated-declarations -Wno-error=unavailable-declarations" \
-            -DCMAKE_OBJCXX_FLAGS="-Wno-deprecated-declarations -Wno-error=deprecated-declarations -Wno-error=unavailable-declarations"
+      - name: Measure
+        run: cargo run --release --example measure
 
-      # Build Targets
-      - name: Build VST3 and Standalone
-        run: |
-          cmake --build build --config Release --parallel
+      - name: Bundle
+        run: cargo nice-plug bundle lupit-phase-expander --release
 
-      # Package Artifacts (Windows)
-      - name: Package Binaries (Windows)
-        if: runner.os == 'Windows'
+      - name: Package (unix)
+        if: runner.os != 'Windows'
         shell: bash
         run: |
           mkdir -p dist
-          7z a dist/LupitPhaseExpander-VST3-${{ matrix.platform_name }}.zip ./${{ matrix.vst3_path }}
-          7z a dist/LupitPhaseExpander-Standalone-${{ matrix.platform_name }}.zip ./${{ matrix.standalone_path }}
+          tar -czf "dist/lupit-phase-expander-${{ matrix.platform }}.${{ matrix.archive }}" \
+            -C target/bundled lupit-phase-expander.vst3 lupit-phase-expander.clap
 
-      # Package Artifacts (macOS)
-      - name: Package Binaries (macOS)
-        if: runner.os == 'macOS'
+      - name: Package (windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
         run: |
-          mkdir -p dist
-          zip -r -y dist/LupitPhaseExpander-VST3-${{ matrix.platform_name }}.zip ./${{ matrix.vst3_path }}
-          zip -r -y dist/LupitPhaseExpander-Standalone-${{ matrix.platform_name }}.zip ./${{ matrix.standalone_path }}
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Compress-Archive -Path target/bundled/* -DestinationPath "dist/lupit-phase-expander-${{ matrix.platform }}.zip"
 
-      # Package Artifacts (Linux)
-      - name: Package Binaries (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          mkdir -p dist
-          tar -czvf dist/LupitPhaseExpander-VST3-${{ matrix.platform_name }}.tar.gz -C $(dirname ${{ matrix.vst3_path }}) $(basename ${{ matrix.vst3_path }})
-          tar -czvf dist/LupitPhaseExpander-Standalone-${{ matrix.platform_name }}.tar.gz -C $(dirname ${{ matrix.standalone_path }}) $(basename ${{ matrix.standalone_path }})
-
-      - name: Upload Artifacts
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
         with:
-          name: LupitPhaseExpander-${{ matrix.platform_name }}
+          name: lupit-phase-expander-${{ matrix.platform }}
           path: dist/*
 
-      # Attach to GitHub Release if a tag was pushed or manually triggered
-      - name: Upload to Release
+      - name: Attach to release
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:

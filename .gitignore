@@ -1,26 +1,12 @@
-# Build artefacts & directories
-build/
-bin/
-*.o
-*.obj
-*.so
-*.dylib
-*.dll
-*.exe
-*.vst3
-*.a
+/target/
+/legacy-juce/build/
+dist/
+*.vst3/
+*.clap/
 
-# JUCE Generated artefacts
-juceaide
-_deps/
-*artefacts*/
-
-# IDE & Editor files
 .vscode/
 .idea/
 *.swp
 *.DS_Store
-
-# Temporary files
-/tmp/
 *.log
+/build/
