@@ -417,7 +417,7 @@ pub fn draw(ui: &mut Ui, host: &mut dyn UiHost, meters: MeterPair) {
     painter.text(
         pos2(l.flow.left() + 10.0, l.flow.bottom() - 8.0),
         Align2::LEFT_BOTTOM,
-        "wideband · 0 ms",
+        "wideband",
         tokens::mono(tokens::FS_2XS),
         tokens::MINT,
     );
