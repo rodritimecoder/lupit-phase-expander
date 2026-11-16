@@ -13,7 +13,6 @@ struct Preview {
 
 fn main() {
     let scale = 2.0f32;
-    let margin = 8.0 * scale;
 
     let mut host = PreviewHost::default();
     host.set_normalized(ParamId::S1Floor, 0.72);
@@ -25,13 +24,24 @@ fn main() {
     };
 
     let mut harness = Harness::builder()
-        .with_size(egui::vec2(WIDTH + 16.0, HEIGHT + 16.0))
+        .with_size(egui::vec2(WIDTH, HEIGHT))
         .with_pixels_per_point(scale)
         .wgpu()
         .build_ui_state(
             move |ui, state: &mut Preview| {
                 if state.fonts_ready {
-                    draw(ui, &mut state.host, meters);
+                    egui::Area::new(ui.scope_id().with("preview"))
+                        .fixed_pos(egui::Pos2::ZERO)
+                        .constrain(false)
+                        .show(ui.ctx(), |ui| {
+                            let rect = egui::Rect::from_min_size(
+                                egui::Pos2::ZERO,
+                                egui::vec2(WIDTH, HEIGHT),
+                            );
+                            ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+                                draw(ui, &mut state.host, meters);
+                            });
+                        });
                 }
             },
             Preview {
@@ -47,8 +57,8 @@ fn main() {
     let image = harness.render().expect("wgpu render");
     let image = image::imageops::crop_imm(
         &image,
-        margin as u32,
-        margin as u32,
+        0,
+        0,
         (WIDTH * scale) as u32,
         (HEIGHT * scale) as u32,
     )

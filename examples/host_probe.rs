@@ -5,6 +5,10 @@
 //! cargo nice-plug bundle lupit-phase-expander --release
 //! cargo run --example host_probe -- target/bundled/lupit-phase-expander.clap
 //! ```
+//!
+//! Pass `--vst3 <path>` (the bundle directory or its shared library) to point the factory check at
+//! a VST3 build instead of auto-discovering the sibling `.vst3` next to the `.clap`. A missing
+//! sibling is reported as `skipped`, not as a failure, so probing a lone `.clap` still works.
 
 use clap_sys::audio_buffer::clap_audio_buffer;
 use clap_sys::entry::clap_plugin_entry;
@@ -15,6 +19,7 @@ use clap_sys::plugin::clap_plugin;
 use clap_sys::process::{clap_process, CLAP_PROCESS_CONTINUE, CLAP_PROCESS_CONTINUE_IF_NOT_QUIET};
 use clap_sys::version::CLAP_VERSION;
 use std::ffi::{c_char, c_void, CStr, CString};
+use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 
 unsafe extern "C" fn host_noop(_: *const clap_host) {}
@@ -34,11 +39,51 @@ unsafe extern "C" fn events_try_push(
     true
 }
 
+/// The VST3 bundle layout uses one directory per platform.
+fn vst3_platform_dir() -> &'static str {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("linux", "x86_64") => "x86_64-linux",
+        ("linux", "aarch64") => "aarch64-linux",
+        ("macos", _) => "MacOS",
+        ("windows", _) => "x86_64-win",
+        _ => "unknown",
+    }
+}
+
+/// Resolves an explicit `--vst3` argument, or the `.vst3` bundle next to the `.clap`.
+fn vst3_library(clap_path: &Path, explicit: Option<PathBuf>) -> Option<PathBuf> {
+    let candidate = explicit.unwrap_or_else(|| {
+        clap_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("lupit-phase-expander.vst3")
+    });
+
+    if candidate.is_dir() {
+        let lib = candidate
+            .join("Contents")
+            .join(vst3_platform_dir())
+            .join("lupit-phase-expander.so");
+        return lib.is_file().then_some(lib);
+    }
+
+    candidate.is_file().then_some(candidate)
+}
+
 fn main() {
-    let path = std::env::args()
-        .nth(1)
-        .unwrap_or_else(|| "target/bundled/lupit-phase-expander.clap".into());
-    let path = std::fs::canonicalize(&path).expect("bundle exists");
+    let mut clap_arg: Option<String> = None;
+    let mut vst3_arg: Option<PathBuf> = None;
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--vst3" => vst3_arg = args.next().map(PathBuf::from),
+            other => clap_arg = Some(other.to_string()),
+        }
+    }
+    let clap_arg =
+        clap_arg.unwrap_or_else(|| "target/bundled/lupit-phase-expander.clap".to_string());
+
+    let path = std::fs::canonicalize(&clap_arg).expect("bundle exists");
     let cpath = CString::new(path.to_str().unwrap()).unwrap();
 
     let mut failures = Vec::new();
@@ -176,6 +221,8 @@ fn main() {
             failures.push("silence did not stay silent".to_string());
         }
 
+        let rms = |x: &[f32]| (x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32).sqrt();
+
         // 2 · loud tone passes at unity
         let amp = 0.5f32;
         for block in 0..64 {
@@ -195,14 +242,40 @@ fn main() {
         }
         let tail = &out_left[frames / 2..];
         let input_tail = &left[frames / 2..];
-        let rms = |x: &[f32]| (x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32).sqrt();
         let db = 20.0 * (rms(tail) / rms(input_tail)).log10();
         println!("tone               status={status} gain={db:+.3} dB");
         if !ok_status(status) || db.abs() > 0.05 {
             failures.push(format!("loud tone was changed by {db:+.2} dB"));
         }
 
-        // 3 · nothing is non-finite
+        // 3 · a quiet tone is pulled down by the default floors (-14 dB and -10 dB)
+        let quiet_amp = 1.0e-3f32;
+        let quiet_offset = (8 + 64) * frames;
+        for block in 0..96 {
+            for i in 0..frames {
+                let n = (block * frames + i) as f32;
+                let s = quiet_amp * (std::f32::consts::TAU * 937.5 * n / 48_000.0).sin();
+                left[i] = s;
+                right[i] = s;
+            }
+            status = process(
+                plugin_ptr,
+                frames as u32,
+                (quiet_offset + block * frames) as i64,
+                &input_buf,
+                &mut output_buf,
+            );
+        }
+        let quiet_db = 20.0 * (rms(&out_left[frames / 2..]) / rms(&left[frames / 2..])).log10();
+        let expected = -24.0f32;
+        println!("expansion          status={status} gain={quiet_db:+.3} dB (floors sum to {expected:+.1})");
+        if !ok_status(status) || quiet_db > -12.0 || (quiet_db - expected).abs() > 3.0 {
+            failures.push(format!(
+                "a -60 dBFS tone was changed by {quiet_db:+.2} dB, expected about {expected:+.1} dB"
+            ));
+        }
+
+        // 4 · nothing is non-finite
         let finite = out_left
             .iter()
             .chain(out_right.iter())
@@ -215,6 +288,39 @@ fn main() {
         (plugin.stop_processing.unwrap())(plugin_ptr);
         (plugin.deactivate.unwrap())(plugin_ptr);
         (plugin.destroy.unwrap())(plugin_ptr);
+
+        // 5 · the sibling VST3 bundle exports the factory entry point
+        let explicit_vst3 = vst3_arg.is_some();
+        match vst3_library(&path, vst3_arg) {
+            None if explicit_vst3 => {
+                println!("vst3               missing (--vst3 path did not resolve)");
+                failures.push("--vst3 did not resolve to a bundle or library".to_string());
+            }
+            None => println!("vst3               skipped (no .vst3 bundle; pass --vst3 <path>)"),
+            Some(lib_path) => match libloading::Library::new(&lib_path) {
+                Err(err) => {
+                    println!(
+                        "vst3               {} unloadable: {err}",
+                        lib_path.display()
+                    );
+                    failures.push(format!("{} could not be loaded", lib_path.display()));
+                }
+                Ok(vst3) => {
+                    let factory = vst3.get::<*const c_void>(b"GetPluginFactory");
+                    let found = factory.is_ok();
+                    println!(
+                        "vst3               {} GetPluginFactory={found}",
+                        lib_path.display()
+                    );
+                    if !found {
+                        failures.push(format!(
+                            "{} does not export GetPluginFactory",
+                            lib_path.display()
+                        ));
+                    }
+                }
+            },
+        }
 
         if failures.is_empty() {
             println!("\nPASS · loaded, activated and processed the built CLAP");

@@ -372,8 +372,8 @@ impl LupitDsp {
                     *l = in_l * self.out_gain;
                     *r = in_r * self.out_gain;
 
-                    min1 = min1.min(g1l);
-                    min2 = min2.min(g2l);
+                    min1 = min1.min(g1l.min(g1r));
+                    min2 = min2.min(g2l.min(g2r));
                 }
             }
             None => {
@@ -533,8 +533,10 @@ mod tests {
     #[test]
     fn stereo_link_applies_one_gain_to_both_channels() {
         let mut dsp = LupitDsp::new(48_000.0);
-        let mut params = DspParams::default();
-        params.stereo_link = true;
+        let params = DspParams {
+            stereo_link: true,
+            ..Default::default()
+        };
 
         let loud = 0.25f32;
         let quiet = 1.0e-4f32;
@@ -558,10 +560,14 @@ mod tests {
     fn unlinked_channels_are_attenuated_independently() {
         let mut linked = LupitDsp::new(48_000.0);
         let mut unlinked = LupitDsp::new(48_000.0);
-        let mut on = DspParams::default();
-        on.stereo_link = true;
-        let mut off = DspParams::default();
-        off.stereo_link = false;
+        let on = DspParams {
+            stereo_link: true,
+            ..Default::default()
+        };
+        let off = DspParams {
+            stereo_link: false,
+            ..Default::default()
+        };
 
         let loud = 0.25f32;
         let quiet = 1.0e-4f32;
@@ -611,5 +617,113 @@ mod tests {
             peak = peak.max(hpf.process(x).abs());
         }
         assert!(peak > 0.95, "1 kHz was attenuated to {peak}");
+    }
+
+    /// A 1 kHz tone, `start` samples into an endless wave so consecutive passes stay continuous.
+    fn tone(amplitude: f32, start: usize, len: usize, fs: f32) -> Vec<f32> {
+        (0..len)
+            .map(|i| {
+                // 1 kHz is well above the 90 Hz detector high-pass, so the level survives.
+                let phase = std::f32::consts::TAU * 1_000.0 * (start + i) as f32 / fs;
+                amplitude * phase.sin()
+            })
+            .collect()
+    }
+
+    /// Unlinked detection gives each channel its own gain. The meters must report the worst of the
+    /// two, otherwise a loud left channel masks a quiet, fully expanded right one.
+    #[test]
+    fn unlinked_right_channel_drives_the_meters() {
+        let params = DspParams {
+            stereo_link: false,
+            ..Default::default()
+        };
+        let fs = 48_000.0f32;
+        let loud = 0.5f32;
+        let quiet = 1.0e-4f32;
+        let len = 4_800;
+
+        let mut dsp = LupitDsp::new(fs);
+        let mut meters = (0.0f32, 0.0f32);
+        let mut ratios = (0.0f32, 0.0f32);
+
+        // The first block carries the detector's start-up dip, so settle on it and read the meters
+        // from the block after it.
+        for pass in 0..2 {
+            let mut left = tone(loud, pass * len, len, fs);
+            let mut right = tone(quiet, pass * len, len, fs);
+            let (in_l, in_r) = (left[len - 1], right[len - 1]);
+            let mut channels = [&mut left[..], &mut right[..]];
+            dsp.process(&mut channels, &params);
+            if pass == 1 {
+                meters = (dsp.stage1_gr_db(), dsp.stage2_gr_db());
+                ratios = (left[len - 1] / in_l, right[len - 1] / in_r);
+            }
+        }
+
+        let (g1, g2) = meters;
+        assert!(
+            g1 < -10.0,
+            "stage 1 meter ignored the unlinked right channel: {g1:.2} dB"
+        );
+        assert!(
+            g2 < -5.0,
+            "stage 2 meter ignored the unlinked right channel: {g2:.2} dB"
+        );
+        assert!(
+            ratios.0 > 0.99,
+            "the loud left channel should still pass at unity, got {:.3}",
+            ratios.0
+        );
+        assert!(
+            ratios.1 < 0.2,
+            "the quiet right channel should be expanded towards the floor, got {:.3}",
+            ratios.1
+        );
+    }
+
+    /// `prepare()` at a rate the instance was not built for must discard every filter and envelope,
+    /// and the coefficients recomputed for that rate must still clamp at the configured floors.
+    #[test]
+    fn prepare_at_96k_resets_state_and_keeps_the_floor() {
+        let params = DspParams::default();
+        let mut dsp = LupitDsp::new(48_000.0);
+
+        let mut left = [1.0e-4f32; 4_800];
+        let mut right = [1.0e-4f32; 4_800];
+        let mut channels = [&mut left[..], &mut right[..]];
+        dsp.process(&mut channels, &params);
+        assert!(
+            dsp.stage1_gr_db() < -1.0,
+            "the 48 kHz pass should have left reduction in the state"
+        );
+
+        dsp.prepare(96_000.0);
+        assert_eq!(dsp.stage1_gr_db(), 0.0, "prepare must clear the meters");
+        assert_eq!(dsp.stage2_gr_db(), 0.0, "prepare must clear the meters");
+
+        let fs = 96_000.0f32;
+        let mut left = [0.0f32; 96_000];
+        let mut right = [0.0f32; 96_000];
+        for (i, (l, r)) in left.iter_mut().zip(right.iter_mut()).enumerate() {
+            let s = 1.0e-4 * (std::f32::consts::TAU * 1_000.0 * i as f32 / fs).sin();
+            *l = s;
+            *r = s;
+        }
+        let mut channels = [&mut left[..], &mut right[..]];
+        dsp.process(&mut channels, &params);
+
+        let g1 = dsp.stage1_gr_db();
+        let g2 = dsp.stage2_gr_db();
+        assert!(
+            (g1 - params.stage1.floor_db).abs() < 0.5,
+            "stage 1 settled at {g1:.2} dB at 96 kHz, expected {:.2} dB",
+            params.stage1.floor_db
+        );
+        assert!(
+            (g2 - params.stage2.floor_db).abs() < 0.5,
+            "stage 2 settled at {g2:.2} dB at 96 kHz, expected {:.2} dB",
+            params.stage2.floor_db
+        );
     }
 }

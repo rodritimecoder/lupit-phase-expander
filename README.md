@@ -86,6 +86,7 @@ Meters read mint → yellow → pink as reduction deepens. The pack's trap (`cor
 ## Build
 
 ```sh
+cargo clippy --all-targets -- -D warnings  # library, examples and tests, no warnings
 cargo test --release                     # DSP + layout + interaction + contrast gates
 cargo run --release --example measure    # 6 measured claims, exits non-zero on failure
 cargo nice-plug bundle lupit-phase-expander --release
@@ -110,21 +111,29 @@ cargo run --example preview --features preview   # writes target/ui-preview.png 
 ## Verified, not asserted
 
 ```
+cargo clippy --all-targets -- -D warnings
+  clean   library, examples and tests compile with no warnings
 cargo test --release
-  dsp        7 passed   knee continuity, floor clamp, unity passthrough, link, HPF, silence
-  ui         4 passed   layout containment/overlap, floor drag, strip click, chip toggle
+  dsp        9 passed   knee continuity, floor clamp, unity passthrough, link, unlinked meters,
+                        96 kHz prepare, HPF, silence
+  ui         8 passed   layout containment/overlap, floor drag, strip click, chip toggle
   tokens     3 passed   8 measured contrast pairs, coral-on-paper trap, glyph legibility
-  lib        3 passed   face ranges vs parameters, defaults, preview host round-trip
+  lib        4 passed   face ranges vs parameters, defaults, preview host, bypass pass-through
 cargo run --release --example measure
   latency 0 samples · floors sum to -24.0/-30.0/-42.0 dB · unity -0.000 dB
   link Δ 0.00e0 · knee worst step 0.010 dB · noise finite, peak 0.200
 cargo run --example host_probe -- target/bundled/lupit-phase-expander.clap
-  descriptor com.lupitaudio.phaseexpander · silence all-zero · tone -0.000 dB · finite
+  descriptor com.lupitaudio.phaseexpander · silence all-zero · tone -0.000 dB
+  expansion -24.000 dB on a -60 dBFS tone · finite · vst3 GetPluginFactory=true
 ```
 
 `host_probe` is a minimal CLAP host: it `dlopen`s the shipped bundle, calls the factory, activates
 at 48 kHz and pushes real buffers through `process`. It exits non-zero if silence stops being
-silent, a loud tone is altered by more than 0.05 dB, or a sample is not finite.
+silent, a loud tone is altered by more than 0.05 dB, a -60 dBFS tone is not pulled down by the
+default floors (about -24 dB), or a sample is not finite. It also `dlopen`s the sibling `.vst3`
+shared library and fails if `GetPluginFactory` is missing; pass `--vst3 <bundle-or-.so>` to point it
+somewhere else, and note that a missing sibling is reported as `skipped`, not as a failure, so a
+lone `.clap` probe still passes.
 
 The preview PNG at `target/ui-preview.png` is rendered by the same `draw()` the plugin calls,
 through `egui_kittest` + wgpu off-screen.
@@ -133,8 +142,8 @@ through `egui_kittest` + wgpu off-screen.
 
 | Path | What it is |
 | :--- | :--- |
-| `src/dsp.rs` | expander engine, high-pass, transfer curve, 7 invariants |
-| `src/params.rs` | 16 host parameters, IDs matching the JUCE build |
+| `src/dsp.rs` | expander engine, high-pass, transfer curve, 9 invariants |
+| `src/params.rs` | 15 host parameters, IDs matching the JUCE build |
 | `src/editor.rs` | layout, interaction, painting, plugin host adapter |
 | `src/tokens.rs` | the design pack as constants, fonts, contrast maths |
 | `tests/ui.rs` | headless geometry + pointer tests |

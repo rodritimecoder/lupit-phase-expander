@@ -43,6 +43,9 @@ pub struct LupitPhaseExpander {
     dsp: LupitDsp,
     egui_state: Arc<EguiEditorState>,
     meters: Arc<Meters>,
+    /// True while the previous block ran bypassed. The first block out of bypass flushes the
+    /// engine so no detector filter or envelope from before the switch survives.
+    was_bypassed: bool,
 }
 
 impl Default for LupitPhaseExpander {
@@ -55,6 +58,7 @@ impl Default for LupitPhaseExpander {
                 1.0,
             ),
             meters: Arc::new(Meters::default()),
+            was_bypassed: false,
         }
     }
 }
@@ -117,15 +121,37 @@ impl Plugin for LupitPhaseExpander {
         _aux: &mut AuxiliaryBuffers,
         _context: &mut impl ProcessContext<Self>,
     ) -> ProcessStatus {
-        let frames = buffer.samples();
+        let channels: &mut [&mut [f32]] = buffer.as_slice();
+        self.process_channels(channels);
+        ProcessStatus::Normal
+    }
+}
+
+impl LupitPhaseExpander {
+    /// The audio-thread body, split out of [`Plugin::process`] so it can be driven by tests
+    /// without a host. `channels` holds one or two equal-length buffers; only the first two are
+    /// processed.
+    fn process_channels(&mut self, channels: &mut [&mut [f32]]) {
+        let frames = channels.first().map_or(0, |buffer| buffer.len());
         if frames == 0 {
-            return ProcessStatus::Normal;
+            return;
         }
 
         if self.params.bypass.value() {
+            // Parameters keep moving while the engine is out of circuit, so switching bypass off
+            // does not jump the floor, threshold or trim. Everything the engine holds is flushed
+            // on the same schedule; bypassed audio is left exactly as the host delivered it.
+            self.advance_smoothers(frames);
+            self.dsp.reset();
             self.meters.gr1.store(0.0, Ordering::Relaxed);
             self.meters.gr2.store(0.0, Ordering::Relaxed);
-            return ProcessStatus::Normal;
+            self.was_bypassed = true;
+            return;
+        }
+
+        if self.was_bypassed {
+            self.was_bypassed = false;
+            self.dsp.reset();
         }
 
         let mut floor1 = [0.0f32; CHUNK];
@@ -134,7 +160,6 @@ impl Plugin for LupitPhaseExpander {
         let mut thresh2 = [0.0f32; CHUNK];
         let mut output = [0.0f32; CHUNK];
 
-        let channels: &mut [&mut [f32]] = buffer.as_slice();
         let mut pos = 0;
 
         while pos < frames {
@@ -186,8 +211,27 @@ impl Plugin for LupitPhaseExpander {
         self.meters
             .gr2
             .store(self.dsp.stage2_gr_db(), Ordering::Relaxed);
+    }
 
-        ProcessStatus::Normal
+    /// Walks every smoothed parameter to its current value without touching audio.
+    fn advance_smoothers(&mut self, frames: usize) {
+        let mut scratch = [0.0f32; CHUNK];
+        let smoothers = [
+            &self.params.s1_floor.smoothed,
+            &self.params.s2_floor.smoothed,
+            &self.params.s1_thresh.smoothed,
+            &self.params.s2_thresh.smoothed,
+            &self.params.out_gain.smoothed,
+        ];
+
+        let mut pos = 0;
+        while pos < frames {
+            let len = CHUNK.min(frames - pos);
+            for smoother in smoothers {
+                smoother.next_block(&mut scratch[..len], len);
+            }
+            pos += len;
+        }
     }
 }
 
@@ -216,10 +260,13 @@ nice_export_clap!(LupitPhaseExpander);
 
 #[cfg(test)]
 mod tests {
+    use super::LupitPhaseExpander;
     use crate::dsp::DspParams;
     use crate::editor::{ParamId, PreviewHost, UiHost};
     use crate::params::LupitParams;
+    use nice_plug::params::InternalParamMut;
     use nice_plug::prelude::{FloatRange, Param};
+    use std::sync::atomic::Ordering;
 
     fn linear_range(param: &nice_plug::prelude::FloatParam) -> (f32, f32) {
         match param.range() {
@@ -276,5 +323,99 @@ mod tests {
         assert!(!host.on(ParamId::Link));
         host.reset(ParamId::Link);
         assert!(host.on(ParamId::Link));
+    }
+
+    fn set_bypass(plugin: &LupitPhaseExpander, bypassed: bool) {
+        unsafe { plugin.params.bypass._internal_set_plain_value(bypassed) };
+    }
+
+    /// What the wrapper does on activation: reset the engine and point every smoother at its
+    /// parameter's current value. Without it the smoothers still read their `0.0` default target.
+    fn activate(plugin: &mut LupitPhaseExpander) {
+        plugin.dsp.prepare(48_000.0);
+        for param in [
+            &plugin.params.s1_floor,
+            &plugin.params.s2_floor,
+            &plugin.params.s1_thresh,
+            &plugin.params.s2_thresh,
+            &plugin.params.out_gain,
+        ] {
+            unsafe { param._internal_update_smoother(48_000.0, true) };
+        }
+    }
+
+    /// Bypass is a pass-through, not a mute: audio must come out bit-identical, the meters must
+    /// read zero, the smoothers must keep walking, and switching it off must leave no stale
+    /// detector or envelope state behind.
+    #[test]
+    fn bypass_passes_audio_and_flushes_the_engine() {
+        let quiet = 1.0e-4f32;
+        let mut plugin = LupitPhaseExpander::default();
+        activate(&mut plugin);
+
+        // Warm the engine so there is state for the transition to throw away.
+        let mut left = [quiet; 512];
+        let mut right = [quiet; 512];
+        plugin.process_channels(&mut [&mut left[..], &mut right[..]]);
+        assert!(
+            plugin.meters.gr1.load(Ordering::Relaxed) < -1.0,
+            "a quiet block should be expanded before bypass"
+        );
+        assert!(!plugin.was_bypassed);
+
+        set_bypass(&plugin, true);
+
+        let mut left = [0.5f32; 512];
+        let mut right = [-0.25f32; 512];
+        let (dry_left, dry_right) = (left, right);
+        plugin.process_channels(&mut [&mut left[..], &mut right[..]]);
+        assert_eq!(left, dry_left, "bypass must not touch the left channel");
+        assert_eq!(right, dry_right, "bypass must not touch the right channel");
+        assert_eq!(plugin.meters.gr1.load(Ordering::Relaxed), 0.0);
+        assert_eq!(plugin.meters.gr2.load(Ordering::Relaxed), 0.0);
+        assert!(plugin.was_bypassed, "the bypass latch should be set");
+        assert_eq!(
+            plugin.dsp.stage1_gr_db(),
+            0.0,
+            "entering bypass must flush the engine"
+        );
+        assert_eq!(plugin.dsp.stage2_gr_db(), 0.0);
+
+        // A parameter moved while bypassed has to reach its target before audio returns.
+        unsafe {
+            plugin.params.s1_floor._internal_set_plain_value(-30.0);
+            plugin
+                .params
+                .s1_floor
+                ._internal_update_smoother(48_000.0, false);
+        }
+        let mut left = [0.0f32; 2_048];
+        let mut right = [0.0f32; 2_048];
+        plugin.process_channels(&mut [&mut left[..], &mut right[..]]);
+        assert!(
+            !plugin.params.s1_floor.smoothed.is_smoothing(),
+            "the floor smoother should have finished moving during bypass"
+        );
+        assert!(
+            (plugin.params.s1_floor.smoothed.previous_value() + 30.0).abs() < 1e-3,
+            "the floor smoother settled at {} dB, expected -30 dB",
+            plugin.params.s1_floor.smoothed.previous_value()
+        );
+
+        set_bypass(&plugin, false);
+
+        let mut left = [quiet; 512];
+        let mut right = [quiet; 512];
+        plugin.process_channels(&mut [&mut left[..], &mut right[..]]);
+        assert!(!plugin.was_bypassed, "leaving bypass must clear the latch");
+        assert!(
+            left[0] / quiet > 0.85,
+            "unbypassing must start from a reset engine, first sample gain {:.3}",
+            left[0] / quiet
+        );
+        assert!(
+            plugin.meters.gr1.load(Ordering::Relaxed) < -1.0,
+            "the engine should expand again after bypass"
+        );
     }
 }

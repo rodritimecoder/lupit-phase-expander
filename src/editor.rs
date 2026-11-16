@@ -115,6 +115,9 @@ pub trait UiHost {
     fn toggle(&mut self, id: ParamId);
     fn begin(&mut self, _id: ParamId) {}
     fn end(&mut self, _id: ParamId) {}
+    fn hpf_hz(&self) -> f32 {
+        90.0
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -238,6 +241,23 @@ pub fn layout(canvas: Rect) -> Layout {
     }
 }
 
+pub fn hero_ladder(rect: Rect) -> Rect {
+    let pad = 10.0;
+    Rect::from_min_max(
+        pos2(rect.right() - pad - 22.0, rect.top() + pad),
+        pos2(rect.right() - pad, rect.bottom() - pad),
+    )
+}
+
+pub fn strip_ladder(rect: Rect) -> Rect {
+    let label_w = 132.0;
+    let value_w = 74.0;
+    Rect::from_min_max(
+        pos2(rect.left() + label_w, rect.top() + 5.0),
+        pos2(rect.right() - value_w, rect.bottom() - 5.0),
+    )
+}
+
 // ── interaction ──────────────────────────────────────────────────────────────────────
 
 enum Edit {
@@ -279,8 +299,18 @@ fn read_edit(ui: &Ui, resp: &Response, current: f32, scale: Rect, axis: Axis) ->
     }
 
     if let Some(pos) = resp.interact_pointer_pos() {
-        if shift && resp.dragged() {
-            return Edit::Value((current - resp.drag_delta().y * 0.0015).clamp(0.0, 1.0));
+        if shift {
+            if resp.dragged() {
+                let delta = match axis {
+                    Axis::Vertical => -resp.drag_delta().y * 0.0015,
+                    Axis::Horizontal => resp.drag_delta().x * 0.0015,
+                };
+                return Edit::Value((current + delta).clamp(0.0, 1.0));
+            }
+            return Edit::None;
+        }
+        if resp.drag_stopped() {
+            return Edit::None;
         }
         let value = match axis {
             Axis::Vertical => {
@@ -335,7 +365,10 @@ pub fn draw(ui: &mut Ui, host: &mut dyn UiHost, meters: MeterPair) {
 
     painter.rect_filled(canvas, tokens::R_0, tokens::INK_900);
     painter.rect_filled(
-        Rect::from_min_max(l.window.min + vec2(6.0, 6.0), l.window.max + vec2(6.0, 6.0)),
+        Rect::from_min_max(
+            l.window.min + Vec2::splat(tokens::SHADOW),
+            l.window.max + Vec2::splat(tokens::SHADOW),
+        ),
         tokens::R_0,
         tokens::INK_950,
     );
@@ -444,12 +477,13 @@ pub fn draw(ui: &mut Ui, host: &mut dyn UiHost, meters: MeterPair) {
         tokens::DIM,
     );
     chip(ui, host, l.slots[0], ParamId::Link, "LINK", tokens::MINT);
+    let hpf_label = format!("HPF {:.0}", host.hpf_hz());
     chip(
         ui,
         host,
         l.slots[1],
         ParamId::HpfOn,
-        "HPF 90",
+        &hpf_label,
         tokens::CORAL,
     );
 
@@ -471,18 +505,15 @@ fn hero(
     id: ParamId,
     accent: Color32,
 ) {
+    let ladder = hero_ladder(rect);
     let resp = ui.interact(
-        rect,
+        ladder.expand(4.0),
         ui.scope_id().with(("hero", index)),
         Sense::click_and_drag(),
     );
     let norm = host.norm(id);
 
     let pad = 10.0;
-    let ladder = Rect::from_min_max(
-        pos2(rect.right() - pad - 22.0, rect.top() + pad),
-        pos2(rect.right() - pad, rect.bottom() - pad),
-    );
     apply(ui, &resp, host, id, ladder, Axis::Vertical);
 
     let painter = ui.painter();
@@ -609,19 +640,14 @@ fn meter(ui: &mut Ui, rect: Rect, label: &str, gr_db: f32) {
 }
 
 fn strip(ui: &mut Ui, host: &mut dyn UiHost, rect: Rect, index: usize, label: &str, id: ParamId) {
+    let ladder = strip_ladder(rect);
     let resp = ui.interact(
-        rect,
+        ladder.expand(4.0),
         ui.scope_id().with(("strip", index)),
         Sense::click_and_drag(),
     );
     let norm = host.norm(id);
 
-    let label_w = 132.0;
-    let value_w = 74.0;
-    let ladder = Rect::from_min_max(
-        pos2(rect.left() + label_w, rect.top() + 5.0),
-        pos2(rect.right() - value_w, rect.bottom() - 5.0),
-    );
     apply(ui, &resp, host, id, ladder, Axis::Horizontal);
 
     let painter = ui.painter();
@@ -837,6 +863,10 @@ impl UiHost for PluginHost<'_> {
         } else if let Some(b) = self.boolean(id) {
             self.setter.end_set_parameter(b);
         }
+    }
+
+    fn hpf_hz(&self) -> f32 {
+        self.params.sc_hpf.value()
     }
 }
 
