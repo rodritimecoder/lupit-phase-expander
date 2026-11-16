@@ -1,5 +1,4 @@
 /target/
-/legacy-juce/build/
 dist/
 *.vst3/
 *.clap/

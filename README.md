@@ -13,7 +13,7 @@ y[n] = x[n] + (-1 · x[n] · G_inv[n]) = x[n] · (1 - G_inv[n]) = x[n] · G_net[
 
 ## Why this is Rust and not JUCE 7
 
-The first version of this plugin was a JUCE 7.0.12 build (kept in [`legacy-juce/`](legacy-juce)).
+The first version of this plugin was a JUCE 7.0.12 build (preserved in git history prior to v2).
 The DSP was already framework-free C++; what JUCE contributed was a `FetchContent` clone, a CMake
 graph, a GUI toolkit whose widgets fought the design brief, and GPL-or-pay licensing. Moving to
 [`nice-plug`](https://codeberg.org/RustAudio/nice-plug) (ISC) replaced all four:
@@ -149,4 +149,3 @@ through `egui_kittest` + wgpu off-screen.
 | `tests/ui.rs` | headless geometry + pointer tests |
 | `examples/measure.rs` | measured behaviour, non-zero exit on failure |
 | `examples/preview.rs` | off-screen render to PNG |
-| `legacy-juce/` | the JUCE 7 implementation this replaces, unmodified |
