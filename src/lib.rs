@@ -27,6 +27,7 @@ const CHUNK: usize = 32;
 pub struct Meters {
     pub gr1: AtomicF32,
     pub gr2: AtomicF32,
+    pub in_db: AtomicF32,
 }
 
 impl Default for Meters {
@@ -34,6 +35,7 @@ impl Default for Meters {
         Self {
             gr1: AtomicF32::new(0.0),
             gr2: AtomicF32::new(0.0),
+            in_db: AtomicF32::new(0.0),
         }
     }
 }
@@ -145,6 +147,7 @@ impl LupitPhaseExpander {
             self.dsp.reset();
             self.meters.gr1.store(0.0, Ordering::Relaxed);
             self.meters.gr2.store(0.0, Ordering::Relaxed);
+            self.meters.in_db.store(0.0, Ordering::Relaxed);
             self.was_bypassed = true;
             return;
         }
@@ -211,6 +214,9 @@ impl LupitPhaseExpander {
         self.meters
             .gr2
             .store(self.dsp.stage2_gr_db(), Ordering::Relaxed);
+        self.meters
+            .in_db
+            .store(self.dsp.input_db(), Ordering::Relaxed);
     }
 
     /// Walks every smoothed parameter to its current value without touching audio.

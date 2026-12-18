@@ -1,73 +1,53 @@
-//! The `glitch-console` design pack, as code.
+//! Studio-dark tokens for the Bertom-inspired editor.
 //!
-//! Every value here is sampled 1-to-1 from
-//! `~/src/my-agent-skills/multimodal/design-pack/looks/glitch-console/tokens.css`. Nothing in
-//! the editor may invent a colour, a type size, a radius or an easing; if a value is missing,
-//! it belongs in this file first.
-//!
-//! The pack's rule that shapes this plugin most: a terminal has six primitives (window, line,
-//! chip, rule, meter, sprite) and **no slider**. The two floors are therefore stepped cell
-//! ladders with a big mono readout, not rotary knobs.
+//! Flat graphite surface, one signal accent (green), white/silver handles, and a single blue
+//! stage-2 cue. Values are checked for text contrast in the tests below.
 
 use egui::{Color32, FontData, FontDefinitions, FontFamily, FontId};
 use std::sync::{Arc, LazyLock};
 
-// ── ink: sampled dark terminal surfaces ────────────────────────────────────────────────
-pub const INK_950: Color32 = Color32::from_rgb(0x0a, 0x0b, 0x10);
-pub const INK_900: Color32 = Color32::from_rgb(0x0e, 0x11, 0x18);
-pub const INK_800: Color32 = Color32::from_rgb(0x12, 0x13, 0x1c);
-pub const INK_700: Color32 = Color32::from_rgb(0x18, 0x1a, 0x26);
-pub const INK_600: Color32 = Color32::from_rgb(0x22, 0x24, 0x33);
-pub const INK_500: Color32 = Color32::from_rgb(0x2b, 0x2e, 0x40);
-pub const RULE: Color32 = Color32::from_rgb(0x3a, 0x3b, 0x48);
-
-// ── paper: cream chrome ───────────────────────────────────────────────────────────────
-pub const PAPER: Color32 = Color32::from_rgb(0xfe, 0xf2, 0xda);
-pub const PAPER_2: Color32 = Color32::from_rgb(0xf3, 0xe4, 0xc3);
+// ── surfaces ──────────────────────────────────────────────────────────────────────────
+pub const CANVAS: Color32 = Color32::from_rgb(0x05, 0x07, 0x0a);
+pub const INK_900: Color32 = Color32::from_rgb(0x0b, 0x0e, 0x13);
+pub const INK_950: Color32 = Color32::from_rgb(0x08, 0x0b, 0x0f);
+pub const INK_800: Color32 = Color32::from_rgb(0x11, 0x15, 0x1b);
+pub const INK_700: Color32 = Color32::from_rgb(0x14, 0x1a, 0x22);
+pub const INK_600: Color32 = Color32::from_rgb(0x1a, 0x22, 0x2c);
+pub const INK_500: Color32 = Color32::from_rgb(0x28, 0x32, 0x3e);
+pub const RULE: Color32 = INK_600;
 
 // ── text ──────────────────────────────────────────────────────────────────────────────
-pub const TEXT: Color32 = Color32::from_rgb(0xe5, 0xe4, 0xeb);
-pub const TEXT_2: Color32 = Color32::from_rgb(0xb4, 0xb4, 0xc0);
-pub const DIM: Color32 = Color32::from_rgb(0x8c, 0x8c, 0x98);
+pub const TEXT: Color32 = Color32::from_rgb(0xe9, 0xed, 0xf2);
+pub const TEXT_2: Color32 = Color32::from_rgb(0xb6, 0xc0, 0xcc);
+pub const DIM: Color32 = Color32::from_rgb(0x8a, 0x95, 0xa5);
+pub const MUTED: Color32 = Color32::from_rgb(0x7f, 0x8b, 0x9c);
 
-// ── accents ───────────────────────────────────────────────────────────────────────────
-pub const CORAL: Color32 = Color32::from_rgb(0xe1, 0x7c, 0x51);
-pub const BLUE: Color32 = Color32::from_rgb(0x62, 0xa5, 0xea);
-pub const PINK: Color32 = Color32::from_rgb(0xdd, 0x6b, 0x95);
-pub const MINT: Color32 = Color32::from_rgb(0x6f, 0xcb, 0xbf);
-pub const YELLOW: Color32 = Color32::from_rgb(0xf2, 0xc9, 0x4c);
-pub const VIOLET: Color32 = Color32::from_rgb(0x78, 0x48, 0xf6);
-pub const DOT_PINK: Color32 = Color32::from_rgb(0xfb, 0x42, 0x74);
-pub const DOT_YELLOW: Color32 = Color32::from_rgb(0xf6, 0xd3, 0x54);
-pub const DOT_MINT: Color32 = Color32::from_rgb(0x6f, 0xcb, 0xbf);
+// ── signal accents ────────────────────────────────────────────────────────────────────
+pub const GREEN: Color32 = Color32::from_rgb(0x62, 0xe0, 0xad);
+pub const GREEN_DIM: Color32 = Color32::from_rgb(0x2e, 0x8a, 0x6c);
+pub const GREEN_DEEP: Color32 = Color32::from_rgb(0x12, 0x33, 0x26);
+pub const BLUE: Color32 = Color32::from_rgb(0x6a, 0xa8, 0xe8);
+pub const BLUE_DIM: Color32 = Color32::from_rgb(0x2f, 0x5b, 0x8a);
+pub const KNOB: Color32 = Color32::from_rgb(0xd9, 0xe0, 0xe9);
+pub const KNOB_DOT: Color32 = Color32::from_rgb(0x7b, 0x87, 0x97);
 
-// ── type: FantasqueSansM Nerd Font Mono, 10px floor ───────────────────────────────────
-pub const FS_2XS: f32 = 10.0;
-pub const FS_XS: f32 = 12.0;
-pub const FS_SM: f32 = 14.0;
-pub const FS_MD: f32 = 16.0;
-pub const FS_LG: f32 = 18.0;
-pub const FS_XL: f32 = 22.0;
+// ── type ──────────────────────────────────────────────────────────────────────────────
+pub const FS_XS: f32 = 10.0;
+pub const FS_SM: f32 = 11.0;
+pub const FS_MD: f32 = 12.0;
+pub const FS_LG: f32 = 14.0;
+pub const FS_XL: f32 = 23.0;
 
-// ── space: a 4px ladder ───────────────────────────────────────────────────────────────
-pub const S_1: f32 = 2.0;
-pub const S_2: f32 = 4.0;
-pub const S_3: f32 = 6.0;
-pub const S_4: f32 = 8.0;
-pub const S_5: f32 = 12.0;
-pub const S_6: f32 = 16.0;
-pub const S_7: f32 = 24.0;
-
-// ── geometry: pixel art has square corners ────────────────────────────────────────────
-pub const R_0: f32 = 0.0;
-pub const B_1: f32 = 1.0;
-pub const B_2: f32 = 2.0;
-pub const SHADOW: f32 = 8.0;
-
-// ── motion: stepped at 30 fps, never eased ────────────────────────────────────────────
-pub const SNAP_MS: u64 = 33;
+// ── geometry ──────────────────────────────────────────────────────────────────────────
+pub const R_WIN: f32 = 6.0;
+pub const R_SM: f32 = 4.0;
+pub const R_TRACK: f32 = 2.0;
 
 static BOLD: LazyLock<FontFamily> = LazyLock::new(|| FontFamily::Name("fantasque-bold".into()));
+
+pub fn sans(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Proportional)
+}
 
 pub fn mono(size: f32) -> FontId {
     FontId::new(size, FontFamily::Monospace)
@@ -77,8 +57,7 @@ pub fn bold(size: f32) -> FontId {
     FontId::new(size, BOLD.clone())
 }
 
-/// Embeds the two TTFs the look ships with so the plugin renders the same on a machine that
-/// has no Fantasque installed. Called from `NiceEguiApp::build`.
+/// Embeds the mono family used for values and labels; called from `NiceEguiApp::build`.
 pub fn install_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
     fonts.font_data.insert(
@@ -133,52 +112,26 @@ pub fn contrast(a: Color32, b: Color32) -> f32 {
 mod tests {
     use super::*;
 
-    /// The measured pairs in the pack's style sheet. If a token drifts, this fails.
     #[test]
-    fn measured_contrast_pairs_hold() {
+    fn text_tokens_clear_the_4_5_floor_on_the_window() {
         let pairs = [
-            ("on-accent on paper", INK_800, PAPER, 16.67),
-            ("text on ink-800", TEXT, INK_800, 14.64),
-            ("yellow on ink-800", YELLOW, INK_800, 11.65),
-            ("mint on ink-800", MINT, INK_800, 9.66),
-            ("blue on ink-800", BLUE, INK_800, 7.12),
-            ("coral on ink-800", CORAL, INK_800, 6.34),
-            ("pink on ink-800", PINK, INK_800, 5.82),
-            ("dim on ink-700", DIM, INK_700, 5.20),
+            ("text", TEXT, 16.0),
+            ("text-2", TEXT_2, 10.0),
+            ("dim", DIM, 6.0),
+            ("muted", MUTED, 5.0),
+            ("green", GREEN, 10.0),
+            ("blue", BLUE, 7.0),
         ];
-        for (name, fg, bg, expected) in pairs {
-            let got = contrast(fg, bg);
-            assert!(
-                (got - expected).abs() < 0.02,
-                "{name}: expected {expected}, measured {got}"
-            );
-            assert!(got >= 4.5, "{name} is below the 4.5:1 body-text floor");
+        for (name, fg, floor) in pairs {
+            let got = contrast(fg, INK_900);
+            assert!(got >= floor, "{name} contrast {got:.2} is below {floor:.1}");
+            assert!(got >= 4.5, "{name} contrast {got:.2} is below 4.5:1");
         }
     }
 
-    /// The pack explicitly forbids coral on paper. Keep the trap covered.
     #[test]
-    fn coral_on_paper_is_rejected() {
-        assert!(contrast(CORAL, PAPER) < 3.0);
-    }
-
-    #[test]
-    fn every_glyph_colour_is_legible_on_the_screen() {
-        for (name, c) in [
-            ("text", TEXT),
-            ("text-2", TEXT_2),
-            ("dim", DIM),
-            ("coral", CORAL),
-            ("blue", BLUE),
-            ("mint", MINT),
-            ("yellow", YELLOW),
-            ("pink", PINK),
-        ] {
-            assert!(
-                contrast(c, INK_800) >= 4.5,
-                "{name} on the screen body is {:.2}:1",
-                contrast(c, INK_800)
-            );
-        }
+    fn dimmed_green_is_visible_on_ink() {
+        assert!(contrast(GREEN_DIM, INK_900) >= 4.5);
+        assert!(contrast(KNOB, INK_900) >= 7.0);
     }
 }

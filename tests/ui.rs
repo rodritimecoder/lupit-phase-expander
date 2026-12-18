@@ -1,11 +1,11 @@
-//! Geometry and interaction checks for the editor.
+//! Geometry and interaction checks for the studio editor.
 //!
-//! These run headless: `egui::Context::run` with a synthetic pointer, no window, no GPU. They
-//! fail if a control moves off the canvas, overlaps another, or stops responding to a click.
+//! Headless: `egui::Context::run_ui` with synthetic pointer, no window or GPU.
 
 use egui::{pos2, vec2, Modifiers, Pos2, Rect, Shape};
 use lupit_phase_expander::editor::{
-    draw, hero_ladder, layout, strip_ladder, MeterPair, ParamId, PreviewHost, UiHost, HEIGHT, WIDTH,
+    combined_gain_db, curve_pos, draw, layout, MeterPair, ParamId, PreviewHost, UiHost, HEIGHT,
+    WIDTH,
 };
 use lupit_phase_expander::tokens;
 
@@ -20,24 +20,24 @@ fn overlaps(a: Rect, b: Rect) -> bool {
 #[test]
 fn layout_sits_inside_the_window_without_overlap() {
     let l = layout(canvas());
-    let inner = l.window.shrink(tokens::B_2);
-
     for (name, rect) in [
-        ("hero 1", l.hero[0]),
-        ("hero 2", l.hero[1]),
-        ("gr 1", l.gr[0]),
-        ("gr 2", l.gr[1]),
-        ("flow", l.flow),
-        ("strip 1", l.strips[0]),
-        ("strip 2", l.strips[1]),
-        ("strip 3", l.strips[2]),
-        ("rule", l.rule),
-        ("chip 1", l.slots[0]),
-        ("chip 2", l.slots[1]),
+        ("plot", l.plot),
+        ("stage 1", l.stages[0]),
+        ("stage 2", l.stages[1]),
+        ("floor 1", l.floor_hit[0]),
+        ("floor 2", l.floor_hit[1]),
+        ("gr 1", l.gr_meter[0]),
+        ("gr 2", l.gr_meter[1]),
+        ("thresh 1", l.thresh_hit[0]),
+        ("thresh 2", l.thresh_hit[1]),
+        ("output", l.output_hit),
+        ("toggle 1", l.toggles[0]),
+        ("toggle 2", l.toggles[1]),
     ] {
         assert!(
-            inner.contains_rect(rect),
-            "{name} escapes the window: {rect:?} vs {inner:?}"
+            l.window.contains_rect(rect),
+            "{name} escapes the window: {rect:?} vs {:?}",
+            l.window
         );
         assert!(
             rect.width() > 0.0 && rect.height() > 0.0,
@@ -45,27 +45,25 @@ fn layout_sits_inside_the_window_without_overlap() {
         );
     }
 
-    let solids = [l.hero[0], l.hero[1], l.gr[0], l.gr[1], l.flow];
+    let solids = [
+        l.plot,
+        l.stages[0],
+        l.stages[1],
+        l.output_hit,
+        l.toggles[0],
+        l.toggles[1],
+    ];
     for (i, a) in solids.iter().enumerate() {
         for b in solids.iter().skip(i + 1) {
             assert!(!overlaps(*a, *b), "widgets overlap: {a:?} and {b:?}");
         }
-        for strip in l.strips {
-            assert!(!overlaps(*a, strip), "strip overlaps {a:?}");
-        }
     }
-
-    let mut previous = l.strips[0];
-    for strip in l.strips.iter().skip(1) {
-        assert!(strip.top() > previous.bottom(), "strips are not stacked");
-        previous = *strip;
+    for i in 0..2 {
+        assert!(!overlaps(l.floor_hit[i], l.gr_meter[i]));
+        assert!(!overlaps(l.floor_hit[i], l.thresh_hit[i]));
+        assert!(!overlaps(l.gr_meter[i], l.thresh_hit[i]));
     }
-
-    assert!(
-        l.rule.top() > previous.bottom(),
-        "footer collides with strips"
-    );
-    assert!(l.titlebar.bottom() <= inner.top() + 26.0 + 0.5);
+    assert!(l.window.shrink(2.0).width() > 0.0);
 }
 
 fn frame_with(
@@ -145,45 +143,56 @@ fn drag(
 }
 
 #[test]
-fn dragging_the_floor_ladder_sets_the_value() {
+fn dragging_the_floor_fader_sets_the_value() {
     let ctx = egui::Context::default();
     tokens::install_fonts(&ctx);
     let mut host = PreviewHost::default();
 
     let l = layout(canvas());
-    let ladder = hero_ladder(l.hero[0]);
-    // 25% up from the bottom of the ladder.
-    let pos = pos2(ladder.center().x, ladder.bottom() - ladder.height() * 0.25);
+    let rail = l.floor_rail[0];
+    let pos = pos2(rail.center().x, rail.bottom() - rail.height() * 0.25);
 
     click(&ctx, &mut host, pos);
 
     let value = host.normalized(ParamId::S1Floor);
     assert!(
         (value - 0.25).abs() < 0.08,
-        "clicking a quarter up the ladder produced {value}"
+        "clicking a quarter up the fader produced {value}"
     );
 
-    // And the default is recoverable.
     host.reset(ParamId::S1Floor);
     assert!((host.normalized(ParamId::S1Floor) - 0.703).abs() < 0.01);
 }
 
 #[test]
-fn clicking_a_strip_ladder_sets_the_threshold() {
+fn clicking_the_threshold_and_output_tracks_sets_values() {
     let ctx = egui::Context::default();
     tokens::install_fonts(&ctx);
     let mut host = PreviewHost::default();
 
     let l = layout(canvas());
-    let ladder = strip_ladder(l.strips[0]);
-    let pos = pos2(ladder.left() + ladder.width() * 0.75, ladder.center().y);
-
-    click(&ctx, &mut host, pos);
-
+    let track = l.thresh_track[0];
+    click(
+        &ctx,
+        &mut host,
+        pos2(track.left() + track.width() * 0.75, track.center().y),
+    );
     let value = host.normalized(ParamId::S1Thresh);
     assert!(
         (value - 0.75).abs() < 0.06,
-        "clicking three quarters along the strip produced {value}"
+        "clicking three quarters along the threshold produced {value}"
+    );
+
+    let out = l.output_track;
+    click(
+        &ctx,
+        &mut host,
+        pos2(out.left() + out.width() * 0.75, out.center().y),
+    );
+    let value = host.normalized(ParamId::OutGain);
+    assert!(
+        (value - 0.75).abs() < 0.06,
+        "clicking three quarters along output trim produced {value}"
     );
 }
 
@@ -196,39 +205,19 @@ fn clicking_labels_does_not_change_parameter_values() {
     let l = layout(canvas());
     let floor_before = host.normalized(ParamId::S1Floor);
     let thresh_before = host.normalized(ParamId::S1Thresh);
+    let cx = l.stages[0].left();
 
-    // Click inside the "STAGE 1 FLOOR" label area and readout area (outside the ladder hitbox).
-    click(
-        &ctx,
-        &mut host,
-        pos2(l.hero[0].left() + 24.0, l.hero[0].top() + 14.0),
-    );
-    click(
-        &ctx,
-        &mut host,
-        pos2(l.hero[0].left() + 30.0, l.hero[0].bottom() - 20.0),
-    );
+    // Header / value readout areas.
+    click(&ctx, &mut host, pos2(cx + 40.0, 72.0));
+    click(&ctx, &mut host, pos2(cx + 30.0, 130.0));
+    click(&ctx, &mut host, pos2(cx + 30.0, 310.0));
     assert!(
         (host.normalized(ParamId::S1Floor) - floor_before).abs() < 1e-6,
-        "clicking hero label/readout changed S1Floor from {floor_before} to {}",
-        host.normalized(ParamId::S1Floor)
-    );
-
-    // Click inside the "THRESH 1" label area and right-side value readout.
-    click(
-        &ctx,
-        &mut host,
-        pos2(l.strips[0].left() + 24.0, l.strips[0].center().y),
-    );
-    click(
-        &ctx,
-        &mut host,
-        pos2(l.strips[0].right() - 20.0, l.strips[0].center().y),
+        "clicking labels changed S1Floor"
     );
     assert!(
         (host.normalized(ParamId::S1Thresh) - thresh_before).abs() < 1e-6,
-        "clicking strip label/readout changed S1Thresh from {thresh_before} to {}",
-        host.normalized(ParamId::S1Thresh)
+        "clicking labels changed S1Thresh"
     );
 }
 
@@ -239,11 +228,10 @@ fn shift_drag_fine_adjustment_and_double_click_reset() {
     let mut host = PreviewHost::default();
 
     let l = layout(canvas());
-    let ladder = hero_ladder(l.hero[0]);
-    let start = ladder.center();
+    let rail = l.floor_rail[0];
+    let start = rail.center();
     let end = start - vec2(0.0, 40.0);
 
-    // Normal drag from midpoint (0.5) up 40px.
     drag(&ctx, &mut host, start, end, Modifiers::default(), 0.0);
     let normal_delta = (host.normalized(ParamId::S1Floor) - 0.5).abs();
     assert!(
@@ -251,19 +239,17 @@ fn shift_drag_fine_adjustment_and_double_click_reset() {
         "normal drag delta too small: {normal_delta}"
     );
 
-    // Reset to midpoint, then Shift+drag the same 40px.
     click(&ctx, &mut host, start);
     let mid = host.normalized(ParamId::S1Floor);
     drag(&ctx, &mut host, start, end, Modifiers::SHIFT, 1.0);
     let shift_delta = (host.normalized(ParamId::S1Floor) - mid).abs();
     assert!(
         shift_delta > 0.0 && shift_delta < normal_delta * 0.5,
-        "expected shift+drag delta ({shift_delta}) to be positive and < half normal delta ({normal_delta})"
+        "shift drag {shift_delta} should be small but positive (normal {normal_delta})"
     );
 
-    // Horizontal Shift+drag on a strip should also fine-adjust.
-    let s_ladder = strip_ladder(l.strips[0]);
-    let s_start = s_ladder.center();
+    let track = l.thresh_track[0];
+    let s_start = track.center();
     let s_end = s_start + vec2(40.0, 0.0);
     drag(&ctx, &mut host, s_start, s_end, Modifiers::default(), 2.0);
     let strip_normal = (host.normalized(ParamId::S1Thresh) - 0.5).abs();
@@ -273,19 +259,13 @@ fn shift_drag_fine_adjustment_and_double_click_reset() {
     let strip_shift = (host.normalized(ParamId::S1Thresh) - strip_mid).abs();
     assert!(
         strip_shift > 0.0 && strip_shift < strip_normal,
-        "expected horizontal shift+drag ({strip_shift}) < normal drag ({strip_normal})"
+        "horizontal shift drag {strip_shift} < normal drag {strip_normal}"
     );
 
-    // Double-click on the hero ladder resets S1Floor to default.
     let default_norm = PreviewHost::default().normalized(ParamId::S1Floor);
     assert!((host.normalized(ParamId::S1Floor) - default_norm).abs() > 0.05);
-    frame_with(
-        &ctx,
-        &mut host,
-        4.00,
-        vec![egui::Event::PointerMoved(start)],
-    )
-    .drop_without_applying_deltas();
+    frame_with(&ctx, &mut host, 4.00, vec![egui::Event::PointerMoved(start)])
+        .drop_without_applying_deltas();
     frame_with(&ctx, &mut host, 4.02, press(start, Modifiers::default()))
         .drop_without_applying_deltas();
     frame_with(&ctx, &mut host, 4.04, release(start, Modifiers::default()))
@@ -298,8 +278,7 @@ fn shift_drag_fine_adjustment_and_double_click_reset() {
 
     assert!(
         (host.normalized(ParamId::S1Floor) - default_norm).abs() < 1e-4,
-        "double-click did not reset S1Floor (got {}, expected {default_norm})",
-        host.normalized(ParamId::S1Floor)
+        "double-click did not reset S1Floor"
     );
 }
 
@@ -310,14 +289,9 @@ fn hover_and_arrow_keys_step_value() {
     let mut host = PreviewHost::default();
 
     let l = layout(canvas());
-    let ladder = hero_ladder(l.hero[0]);
-    let pos = ladder.center();
+    let pos = l.floor_rail[0].center();
     let initial = host.normalized(ParamId::S1Floor);
-
-    // Hover over the ladder.
     frame(&ctx, &mut host, vec![egui::Event::PointerMoved(pos)]);
-
-    // ArrowUp steps up.
     frame(
         &ctx,
         &mut host,
@@ -332,11 +306,8 @@ fn hover_and_arrow_keys_step_value() {
     let after_up = host.normalized(ParamId::S1Floor);
     assert!(
         (after_up - (initial + 0.05)).abs() < 1e-4,
-        "ArrowUp stepped to {after_up}, expected {}",
-        initial + 0.05
+        "ArrowUp stepped to {after_up}"
     );
-
-    // ArrowDown steps back down.
     frame(
         &ctx,
         &mut host,
@@ -349,10 +320,7 @@ fn hover_and_arrow_keys_step_value() {
         }],
     );
     let after_down = host.normalized(ParamId::S1Floor);
-    assert!(
-        (after_down - initial).abs() < 1e-4,
-        "ArrowDown stepped to {after_down}, expected {initial}"
-    );
+    assert!((after_down - initial).abs() < 1e-4);
 }
 
 fn collect_texts(shape: &Shape, out: &mut Vec<String>) {
@@ -368,7 +336,7 @@ fn collect_texts(shape: &Shape, out: &mut Vec<String>) {
 }
 
 #[test]
-fn dynamic_hpf_chip_reflects_host_hpf_hz() {
+fn dynamic_hpf_toggle_reflects_host_hpf_hz() {
     struct CustomHpfHost {
         inner: PreviewHost,
         hz: f32,
@@ -404,35 +372,53 @@ fn dynamic_hpf_chip_reflects_host_hpf_hz() {
         inner: PreviewHost::default(),
         hz: 145.0,
     };
-
     let output = frame_with(&ctx, &mut host, 0.0, vec![]);
     let mut texts = Vec::new();
     for clipped in &output.shapes {
         collect_texts(&clipped.shape, &mut texts);
     }
-
     assert!(
-        texts.iter().any(|t| t == "HPF 145"),
-        "expected dynamic HPF 145 chip text, got {texts:?}"
+        texts.iter().any(|t| t == "HPF 145 Hz"),
+        "expected dynamic HPF 145 Hz, got {texts:?}"
     );
-    assert!(
-        !texts.iter().any(|t| t == "HPF 90"),
-        "hardcoded HPF 90 should not appear when hpf_hz() is 145"
-    );
+    assert!(!texts.iter().any(|t| t == "HPF 90 Hz"));
 }
 
 #[test]
-fn the_footer_chips_toggle() {
+fn text_toggles_toggle_link_and_hpf() {
     let ctx = egui::Context::default();
     tokens::install_fonts(&ctx);
     let mut host = PreviewHost::default();
 
     let l = layout(canvas());
     assert!(host.on(ParamId::Link));
+    click(&ctx, &mut host, l.toggles[0].center());
+    assert!(!host.on(ParamId::Link), "LINK toggle did not go off");
+    click(&ctx, &mut host, l.toggles[0].center());
+    assert!(host.on(ParamId::Link), "LINK toggle did not go on");
 
-    click(&ctx, &mut host, l.slots[0].center());
-    assert!(!host.on(ParamId::Link), "LINK chip did not toggle off");
+    assert!(host.on(ParamId::HpfOn));
+    click(&ctx, &mut host, l.toggles[1].center());
+    assert!(!host.on(ParamId::HpfOn), "HPF toggle did not go off");
+}
 
-    click(&ctx, &mut host, l.slots[0].center());
-    assert!(host.on(ParamId::Link), "LINK chip did not toggle on");
+#[test]
+fn dragging_a_curve_handle_moves_the_threshold() {
+    let ctx = egui::Context::default();
+    tokens::install_fonts(&ctx);
+    let mut host = PreviewHost::default();
+
+    let l = layout(canvas());
+    let (s1t, s1f, s2t, s2f) = (-32.0, -14.0, -42.0, -10.0);
+    let (g1, g2) = combined_gain_db(s1t, s1f, s2t, s2f, s1t);
+    let from = curve_pos(l.plot, s1t, s1t + g1 + g2);
+    let to = curve_pos(l.plot, -20.0, -20.0);
+
+    drag(&ctx, &mut host, from, to, Modifiers::default(), 0.0);
+    let expected = (-20.0 + 60.0) / 60.0;
+    let got = host.normalized(ParamId::S1Thresh);
+    assert!(
+        (got - expected).abs() < 0.06,
+        "dragging the threshold handle produced {got}, expected about {expected}"
+    );
 }

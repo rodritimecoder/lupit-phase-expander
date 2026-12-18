@@ -48,38 +48,35 @@ The editor is the same stack already proven locally in [Pairfield](../binaural-m
 
 ## The design brief
 
-The editor applies the `glitch-console` design pack
-(`~/src/my-agent-skills/multimodal/design-pack/looks/glitch-console`). Every colour, type size,
-spacing step, radius and frame duration in [`src/tokens.rs`](src/tokens.rs) is sampled from that
-pack's `tokens.css`; `cargo test` re-measures its contrast pairs and fails on drift.
+The editor is a flat studio-dark instrument inspired by Bertom's Denoiser Classic: one graphite
+surface, no card panels, one signal accent, and live audio state as the main visual feedback.
+`src/tokens.rs` holds the palette, type scale and contrast gates; `cargo test` checks the text
+tokens clear WCAG 4.5:1 on the window and that dimmed green stays legible.
 
-The pack's load-bearing rule is that **a terminal has six primitives and no seventh**, and none of
-them is a slider. So there are no rotary knobs here:
-
-| Pack primitive | Where it is used |
+| Element | Purpose |
 | :--- | :--- |
-| `.win` `--paper` | cream titlebar with three square dots and an ink `2-STAGE` chip |
-| `.rule` | window border, card outlines, dashed hero divider, footer rule |
-| `.bar` | the two floor ladders (20 cells), the three trim ladders (12), both GR meters (14) |
-| `.chip` | `LINK` and `HPF 90` toggles in the footer |
-| `.line` | the signal-flow column (`in x[n] → s1 coarse → s2 trim → out y[n]`) |
-| `.sprite` | not used — this plugin has no agents to animate |
+| Live transfer curve | plots the combined stage 1 + stage 2 I/O curve from the face parameters; the dot tracks the input peak and the measured per-stage gain reduction |
+| Curve handles | draggable threshold handles for `s1_thresh` and `s2_thresh` directly on the curve |
+| Floor faders | Bertom-style vertical rails with white round handles and a green GR meter beside each |
+| Threshold / output sliders | compact horizontal rails under each stage and in the dock |
+| Plain text toggles | `LINK` and `HPF 90 Hz` as dot + label, no boxes |
+| Live readout | `IN … OUT …` inside the plot, plus per-stage `GR` values |
 
 Type is `FantasqueSansM Nerd Font Mono`, embedded at build time (regular + bold under
-`assets/`, OFL). Motion is 30 fps `request_repaint_after(33 ms)`; nothing eases.
-
-Coral is stage 1, blue is stage 2 — the pack's conductor/frontend accents, one worker per stage.
-Meters read mint → yellow → pink as reduction deepens. The pack's trap (`coral` on `paper` is
-2.63:1) is covered by `coral_on_paper_is_rejected`.
+`assets/`, OFL). Green is the single signal accent; blue marks stage 2. Motion is 30 fps
+`request_repaint_after(33 ms)`. The editor repaints the live curve and meters from the lock-free
+`Meters` atomics (`gr1`, `gr2`, `in_db`).
 
 ## Controls
 
-- **Two hero ladders**: `STAGE 1 FLOOR` (−40…−3 dB) and `STAGE 2 FLOOR` (−30…−2 dB). Drag, or
-  click the ladder; shift-drag trims finely; double-click or Cmd-click resets; arrow keys step when
+- **Two floor faders**: `STAGE 1 FLOOR` (−40…−3 dB) and `STAGE 2 FLOOR` (−30…−2 dB). Click/drag
+  the rail; shift-drag trims finely; double-click or Cmd-click resets; arrow keys step when
   hovered.
-- **One strip each**: `THRESH 1`, `THRESH 2`, `OUTPUT TRIM`.
-- **Two meters**: per-stage gain reduction, 0…30 dB.
-- **Two chips**: `LINK` (stereo-linked detection) and `HPF 90` (detector high-pass, 90 Hz).
+- **Two threshold sliders and curve handles**: `THRESH 1`, `THRESH 2`, adjustable on the rail or
+  by dragging the ring handle on the transfer curve.
+- **Output trim**: horizontal rail with centre detent.
+- **Two text toggles**: `LINK` (stereo-linked detection) and `HPF 90 Hz` (detector high-pass).
+- **Two GR meters**: per-stage gain reduction, 0…30 dB.
 - Ratio, attack, release and the HPF frequency are exposed to the host and appear in its generic
   editor, but stay off the face: they are tuning, not performance.
 
@@ -116,8 +113,9 @@ cargo clippy --all-targets -- -D warnings
 cargo test --release
   dsp        9 passed   knee continuity, floor clamp, unity passthrough, link, unlinked meters,
                         96 kHz prepare, HPF, silence
-  ui         8 passed   layout containment/overlap, floor drag, strip click, chip toggle
-  tokens     3 passed   8 measured contrast pairs, coral-on-paper trap, glyph legibility
+  ui         9 passed   layout containment/overlap, floor/threshold/output drag, curve handle,
+                        text toggles, shift fine/double-click reset, arrows, dynamic HPF label
+  tokens     2 passed   text-token contrast pairs on the window, dimmed-green legibility
   lib        4 passed   face ranges vs parameters, defaults, preview host, bypass pass-through
 cargo run --release --example measure
   latency 0 samples · floors sum to -24.0/-30.0/-42.0 dB · unity -0.000 dB

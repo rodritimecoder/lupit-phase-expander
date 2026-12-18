@@ -264,6 +264,7 @@ pub struct LupitDsp {
     out_gain: f32,
     meter1_db: f32,
     meter2_db: f32,
+    input_db: f32,
 }
 
 impl LupitDsp {
@@ -284,6 +285,7 @@ impl LupitDsp {
             out_gain: 1.0,
             meter1_db: 0.0,
             meter2_db: 0.0,
+            input_db: 0.0,
         }
     }
 
@@ -308,6 +310,7 @@ impl LupitDsp {
         }
         self.meter1_db = 0.0;
         self.meter2_db = 0.0;
+        self.input_db = 0.0;
     }
 
     pub fn set_params(&mut self, params: &DspParams) {
@@ -332,6 +335,11 @@ impl LupitDsp {
         self.meter2_db
     }
 
+    /// Peak input level of the last processed block, in dBFS.
+    pub fn input_db(&self) -> f32 {
+        self.input_db
+    }
+
     /// Processes one block. `channels` holds one or two equal-length buffers.
     pub fn process(&mut self, channels: &mut [&mut [f32]], params: &DspParams) {
         if channels.is_empty() {
@@ -354,12 +362,14 @@ impl LupitDsp {
 
         let mut min1 = 1.0f32;
         let mut min2 = 1.0f32;
+        let mut peak = 0.0f32;
 
         match right {
             Some(right) => {
                 for (l, r) in left.iter_mut().zip(right.iter_mut()) {
                     let mut in_l = *l;
                     let mut in_r = *r;
+                    peak = peak.max(in_l.abs()).max(in_r.abs());
 
                     let (g1l, g1r) = self.detect1(in_l, in_r, &p);
                     in_l *= g1l;
@@ -379,6 +389,7 @@ impl LupitDsp {
             None => {
                 for m in left.iter_mut() {
                     let mut sample = *m;
+                    peak = peak.max(sample.abs());
 
                     let g1 = self.detect1(sample, sample, &p).0;
                     sample *= g1;
@@ -396,6 +407,7 @@ impl LupitDsp {
 
         self.meter1_db = gain_to_db(min1);
         self.meter2_db = gain_to_db(min2);
+        self.input_db = gain_to_db(peak);
     }
 
     #[inline]

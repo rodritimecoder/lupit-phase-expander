@@ -15,12 +15,11 @@ fn main() {
     let scale = 2.0f32;
 
     let mut host = PreviewHost::default();
-    host.set_normalized(ParamId::S1Floor, 0.72);
-    host.set_normalized(ParamId::S2Floor, 0.58);
 
     let meters = MeterPair {
-        gr1_db: -9.4,
-        gr2_db: -2.6,
+        gr1_db: -12.0,
+        gr2_db: -8.0,
+        in_db: -38.0,
     };
 
     let mut harness = Harness::builder()

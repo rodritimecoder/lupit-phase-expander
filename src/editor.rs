@@ -1,15 +1,11 @@
-//! The editor: `glitch-console` applied to a two-stage expander.
-//!
-//! Six primitives, no seventh. The window is a cream titlebar over an ink screen; each floor is
-//! a `.bar` ladder with a mono readout; the gain-reduction meters are `.bar`s; stereo link and
-//! the detector high-pass are `.chip`s; the footer is a `.rule` plus two `.line`s. There is no
-//! rotary, no radius, no easing, and no colour outside [`crate::tokens`].
+//! Flat studio editor: live transfer curve, metered faders, plain text toggles.
 
+use crate::dsp::{target_gr_db, StageParams};
 use crate::params::LupitParams;
 use crate::tokens;
 use egui::{
-    pos2, vec2, Align2, Color32, CursorIcon, Pos2, Rect, Response, Sense, Stroke, StrokeKind, Ui,
-    Vec2,
+    pos2, vec2, Align2, Color32, CursorIcon, Pos2, Rect, Response, Sense, Shape, Stroke, StrokeKind,
+    Ui, Vec2,
 };
 use nice_plug::context::gui::{GuiContext, ParamSetter};
 use nice_plug::prelude::*;
@@ -17,17 +13,13 @@ use nice_plug_egui::{Frame, NiceEguiApp};
 use std::sync::Arc;
 use std::time::Duration;
 
-pub const WIDTH: f32 = 560.0;
-pub const HEIGHT: f32 = 370.0;
+pub const WIDTH: f32 = 680.0;
+pub const HEIGHT: f32 = 438.0;
 
-const TITLEBAR_H: f32 = 26.0;
-const HERO_H: f32 = 176.0;
-const STRIP_H: f32 = 22.0;
-const STRIP_GAP: f32 = 8.0;
-const FOOTER_H: f32 = 26.0;
-const CELLS_HERO: usize = 20;
-const CELLS_STRIP: usize = 12;
-const CELLS_METER: usize = 14;
+const PLOT_X0: f32 = 62.0;
+const PLOT_X1: f32 = 338.0;
+const PLOT_Y0: f32 = 90.0;
+const PLOT_Y1: f32 = 272.0;
 
 // ── parameters the face exposes ───────────────────────────────────────────────────────
 
@@ -90,7 +82,7 @@ impl ParamId {
         }
     }
 
-    fn plain(self, normalized: f32) -> f32 {
+    pub fn plain(self, normalized: f32) -> f32 {
         let (min, max) = self.range();
         min + normalized.clamp(0.0, 1.0) * (max - min)
     }
@@ -98,14 +90,12 @@ impl ParamId {
     pub fn format(self, plain: f32) -> String {
         match self {
             ParamId::Link | ParamId::HpfOn => String::new(),
-            ParamId::OutGain => format!("{plain:+.1} dB"),
             _ => format!("{plain:+.1} dB"),
         }
     }
 }
 
-/// What the editor needs from the host. The plugin backs this with `ParamSetter`, the preview
-/// binary and the tests back it with plain floats.
+/// What the editor needs from the host.
 pub trait UiHost {
     fn norm(&self, id: ParamId) -> f32;
     fn text(&self, id: ParamId) -> String;
@@ -124,141 +114,146 @@ pub trait UiHost {
 pub struct MeterPair {
     pub gr1_db: f32,
     pub gr2_db: f32,
+    pub in_db: f32,
 }
 
 // ── geometry ──────────────────────────────────────────────────────────────────────────
 
 #[derive(Clone, Debug)]
-#[allow(dead_code)] // read by `tests/ui.rs` and the preview
 pub struct Layout {
     pub canvas: Rect,
     pub window: Rect,
-    pub titlebar: Rect,
-    pub dots: [Rect; 3],
-    pub title: Pos2,
-    pub chip: Rect,
-    pub hero: [Rect; 2],
-    pub gr: [Rect; 2],
-    pub flow: Rect,
-    pub strips: [Rect; 3],
-    pub rule: Rect,
-    pub footer_left: Pos2,
-    pub footer_right: Pos2,
-    pub slots: [Rect; 2],
+    pub plot: Rect,
+    pub stages: [Rect; 2],
+    /// Vertical scale rect for each floor fader (same y range as the visible rail).
+    pub floor_rail: [Rect; 2],
+    pub floor_hit: [Rect; 2],
+    pub gr_meter: [Rect; 2],
+    pub thresh_track: [Rect; 2],
+    pub thresh_hit: [Rect; 2],
+    pub output_track: Rect,
+    pub output_hit: Rect,
+    pub toggles: [Rect; 2],
+    pub dock_y: f32,
 }
 
 pub fn layout(canvas: Rect) -> Layout {
-    let window = Rect::from_min_max(
-        canvas.min,
-        canvas.max - vec2(tokens::SHADOW, tokens::SHADOW),
-    );
-    let inner = window.shrink(tokens::B_2);
-
-    let titlebar = Rect::from_min_size(inner.min, vec2(inner.width(), TITLEBAR_H));
-
-    let dot_y = titlebar.center().y;
-    let dots = std::array::from_fn(|i| {
-        Rect::from_min_size(
-            pos2(inner.left() + 10.0 + i as f32 * 16.0, dot_y - 5.5),
-            Vec2::splat(11.0),
-        )
-    });
-
-    let title = pos2(dots[2].right() + 12.0, dot_y);
-
-    let chip_w = 62.0;
-    let chip = Rect::from_min_size(
-        pos2(titlebar.right() - 10.0 - chip_w, titlebar.center().y - 8.0),
-        vec2(chip_w, 16.0),
-    );
-
-    let body = Rect::from_min_max(pos2(inner.left(), titlebar.bottom()), inner.max)
-        .shrink2(vec2(14.0, 12.0));
-
-    // Two groups: hero ladder + its gain-reduction meter, with a signal-flow column between.
-    let hero_w = 152.0;
-    let gr_w = 38.0;
-    let gap = 12.0;
-    let group = hero_w + gap + gr_w;
-    let between = (body.width() - group * 2.0).max(24.0);
-    let top = body.top();
-
-    let hero_rect = |i: usize| {
-        let x = body.left() + i as f32 * (group + between);
-        Rect::from_min_size(pos2(x, top), vec2(hero_w, HERO_H))
+    let origin = canvas.min;
+    let r = |x: f32, y: f32, w: f32, h: f32| {
+        Rect::from_min_size(origin + vec2(x, y), vec2(w, h))
     };
-    let gr_rect = |i: usize| {
-        let x = body.left() + i as f32 * (group + between) + hero_w + gap;
-        Rect::from_min_size(pos2(x, top), vec2(gr_w, HERO_H))
-    };
+    let x0 = 372.0;
+    let x1 = 520.0;
+    let stage_x = [x0, x1];
+    let mut floor_rail = [Rect::NOTHING; 2];
+    let mut floor_hit = [Rect::NOTHING; 2];
+    let mut gr_meter = [Rect::NOTHING; 2];
+    let mut thresh_track = [Rect::NOTHING; 2];
+    let mut thresh_hit = [Rect::NOTHING; 2];
+    let mut stages = [Rect::NOTHING; 2];
 
-    let flow_w = (between - 16.0).max(24.0);
-    let flow = Rect::from_min_size(
-        pos2(body.left() + group + (between - flow_w) * 0.5, top + 18.0),
-        vec2(flow_w, HERO_H - 36.0),
+    for i in 0..2 {
+        let cx = stage_x[i];
+        stages[i] = r(cx, 58.0, 130.0, 280.0);
+        let fx = cx + 38.0;
+        floor_rail[i] = Rect::from_min_max(
+            origin + vec2(fx - 18.0, 146.0),
+            origin + vec2(fx + 18.0, 258.0),
+        );
+        floor_hit[i] = floor_rail[i].expand2(vec2(2.0, 4.0));
+        let mx = cx + 76.0;
+        gr_meter[i] = Rect::from_min_max(
+            origin + vec2(mx - 5.0, 146.0),
+            origin + vec2(mx + 5.0, 258.0),
+        );
+        thresh_track[i] = r(cx + 4.0, 326.0, 114.0, 3.0);
+        thresh_hit[i] = Rect::from_min_max(
+            pos2(thresh_track[i].left(), thresh_track[i].center().y - 12.0),
+            pos2(thresh_track[i].right(), thresh_track[i].center().y + 12.0),
+        );
+    }
+
+    let plot = Rect::from_min_max(
+        origin + vec2(PLOT_X0, PLOT_Y0),
+        origin + vec2(PLOT_X1, PLOT_Y1),
     );
-
-    let strips_top = top + HERO_H + 18.0;
-    let strips = std::array::from_fn(|i| {
-        Rect::from_min_size(
-            pos2(body.left(), strips_top + i as f32 * (STRIP_H + STRIP_GAP)),
-            vec2(body.width(), STRIP_H),
-        )
-    });
-
-    let rule_y = body.bottom() - FOOTER_H;
-    let rule = Rect::from_min_size(pos2(body.left(), rule_y), vec2(body.width(), tokens::B_1));
-    let footer_y = rule_y + FOOTER_H * 0.5 + 3.0;
-
-    let slot_w = 62.0;
-    let slot_gap = 8.0;
-    let slots = [
-        Rect::from_min_size(
-            pos2(body.right() - slot_w * 2.0 - slot_gap, footer_y - 8.0),
-            vec2(slot_w, 16.0),
-        ),
-        Rect::from_min_size(
-            pos2(body.right() - slot_w, footer_y - 8.0),
-            vec2(slot_w, 16.0),
-        ),
-    ];
+    let output_track = Rect::from_min_max(origin + vec2(136.0, 387.0), origin + vec2(416.0, 391.0));
+    let output_hit = Rect::from_min_max(
+        pos2(132.0, 377.0) + origin.to_vec2(),
+        pos2(420.0, 401.0) + origin.to_vec2(),
+    );
+    let toggles = [r(480.0, 372.0, 76.0, 36.0), r(564.0, 372.0, 86.0, 36.0)];
 
     Layout {
         canvas,
-        window,
-        titlebar,
-        dots,
-        title,
-        chip,
-        hero: [hero_rect(0), hero_rect(1)],
-        gr: [gr_rect(0), gr_rect(1)],
-        flow,
-        strips,
-        rule,
-        footer_left: pos2(body.left(), footer_y),
-        footer_right: pos2(slots[0].left() - 14.0, footer_y),
-        slots,
+        window: r(10.0, 10.0, 660.0, 418.0),
+        plot,
+        stages,
+        floor_rail,
+        floor_hit,
+        gr_meter,
+        thresh_track,
+        thresh_hit,
+        output_track,
+        output_hit,
+        toggles,
+        dock_y: origin.y + 350.0,
     }
 }
 
-pub fn hero_ladder(rect: Rect) -> Rect {
-    let pad = 10.0;
-    Rect::from_min_max(
-        pos2(rect.right() - pad - 22.0, rect.top() + pad),
-        pos2(rect.right() - pad, rect.bottom() - pad),
+// ── curve maths ───────────────────────────────────────────────────────────────────────
+
+fn gr_db(threshold_db: f32, floor_db: f32, ratio: f32, knee_db: f32, level_db: f32) -> f32 {
+    target_gr_db(
+        &StageParams {
+            threshold_db,
+            floor_db,
+            ratio,
+            attack_ms: 0.0,
+            release_ms: 0.0,
+            knee_db,
+        },
+        level_db,
     )
 }
 
-pub fn strip_ladder(rect: Rect) -> Rect {
-    let label_w = 132.0;
-    let value_w = 74.0;
-    Rect::from_min_max(
-        pos2(rect.left() + label_w, rect.top() + 5.0),
-        pos2(rect.right() - value_w, rect.bottom() - 5.0),
+/// Gain reduction of each stage in dB for a given input level, using the face's fixed
+/// ratios and knees (the same defaults as `DspParams`).
+pub fn combined_gain_db(
+    s1_thresh: f32,
+    s1_floor: f32,
+    s2_thresh: f32,
+    s2_floor: f32,
+    input_db: f32,
+) -> (f32, f32) {
+    let g1 = gr_db(s1_thresh, s1_floor, 3.0, 4.0, input_db);
+    let out1 = input_db + g1;
+    let g2 = gr_db(s2_thresh, s2_floor, 2.0, 6.0, out1);
+    (g1, g2)
+}
+
+pub fn plot_x(plot: Rect, input_db: f32) -> f32 {
+    plot.left() + (input_db + 60.0) / 60.0 * plot.width()
+}
+
+pub fn plot_y(plot: Rect, output_db: f32) -> f32 {
+    plot.bottom() - (output_db + 90.0) / 90.0 * plot.height()
+}
+
+pub fn curve_pos(plot: Rect, input_db: f32, output_db: f32) -> Pos2 {
+    pos2(plot_x(plot, input_db), plot_y(plot, output_db))
+}
+
+fn host_stage_params(host: &dyn UiHost) -> (f32, f32, f32, f32) {
+    (
+        ParamId::S1Thresh.plain(host.norm(ParamId::S1Thresh)),
+        ParamId::S1Floor.plain(host.norm(ParamId::S1Floor)),
+        ParamId::S2Thresh.plain(host.norm(ParamId::S2Thresh)),
+        ParamId::S2Floor.plain(host.norm(ParamId::S2Floor)),
     )
 }
 
-// ── interaction ──────────────────────────────────────────────────────────────────────
+// ── interaction ───────────────────────────────────────────────────────────────────────
 
 enum Edit {
     None,
@@ -272,8 +267,6 @@ enum Axis {
     Horizontal,
 }
 
-/// One interaction model for every ladder: drag to set, shift to trim finely, double-click or
-/// Cmd-click to return to the default, arrows when hovered.
 fn read_edit(ui: &Ui, resp: &Response, current: f32, scale: Rect, axis: Axis) -> Edit {
     let shift = ui.input(|i| i.modifiers.shift);
     let command = ui.input(|i| i.modifiers.command);
@@ -356,374 +349,373 @@ fn apply(ui: &Ui, resp: &Response, host: &mut dyn UiHost, id: ParamId, scale: Re
     }
 }
 
-// ── painting ─────────────────────────────────────────────────────────────────────────
+// ── painting ──────────────────────────────────────────────────────────────────────────
 
 pub fn draw(ui: &mut Ui, host: &mut dyn UiHost, meters: MeterPair) {
     let canvas = ui.max_rect();
     let l = layout(canvas);
+    let o = canvas.min;
     let painter = ui.painter().clone();
 
-    painter.rect_filled(canvas, tokens::R_0, tokens::INK_900);
-    painter.rect_filled(
-        Rect::from_min_max(
-            l.window.min + Vec2::splat(tokens::SHADOW),
-            l.window.max + Vec2::splat(tokens::SHADOW),
-        ),
-        tokens::R_0,
-        tokens::INK_950,
-    );
-    painter.rect_filled(l.window, tokens::R_0, tokens::INK_800);
-
-    // ── window: cream titlebar ───────────────────────────────────────────────────────
-    painter.rect_filled(l.titlebar, tokens::R_0, tokens::PAPER);
-    painter.rect_filled(
-        Rect::from_min_max(
-            pos2(l.titlebar.left(), l.titlebar.bottom() - tokens::B_2),
-            l.titlebar.max,
-        ),
-        tokens::R_0,
-        tokens::INK_950,
-    );
-    for (rect, colour) in
-        l.dots
-            .iter()
-            .zip([tokens::DOT_PINK, tokens::DOT_YELLOW, tokens::DOT_MINT])
-    {
-        painter.rect_filled(*rect, tokens::R_0, tokens::INK_950);
-        painter.rect_filled(rect.shrink(tokens::B_2), tokens::R_0, colour);
-    }
-    painter.text(
-        l.title,
-        Align2::LEFT_CENTER,
-        "lupit phase expander",
-        tokens::bold(tokens::FS_SM),
-        tokens::INK_950,
-    );
-    painter.rect_filled(l.chip, tokens::R_0, tokens::INK_800);
-    painter.text(
-        l.chip.center(),
-        Align2::CENTER_CENTER,
-        "2-STAGE",
-        tokens::bold(tokens::FS_2XS),
-        tokens::CORAL,
-    );
-
-    // ── hero ladders ────────────────────────────────────────────────────────────────
-    hero(
-        ui,
-        host,
-        l.hero[0],
-        0,
-        "STAGE 1 FLOOR",
-        ParamId::S1Floor,
-        tokens::CORAL,
-    );
-    hero(
-        ui,
-        host,
-        l.hero[1],
-        1,
-        "STAGE 2 FLOOR",
-        ParamId::S2Floor,
-        tokens::BLUE,
-    );
-
-    meter(ui, l.gr[0], "GR 1", meters.gr1_db);
-    meter(ui, l.gr[1], "GR 2", meters.gr2_db);
-
-    // ── signal flow (a `.line` list, nothing more) ───────────────────────────────────
-    painter.rect_filled(
-        Rect::from_min_size(l.flow.min, vec2(tokens::B_1, l.flow.height())),
-        tokens::R_0,
-        tokens::RULE,
-    );
-    let lines = ["in  x[n]", "s1  coarse", "s2  trim", "out y[n]"];
-    for (i, line) in lines.iter().enumerate() {
-        painter.text(
-            pos2(l.flow.left() + 10.0, l.flow.top() + 16.0 + i as f32 * 30.0),
-            Align2::LEFT_CENTER,
-            *line,
-            tokens::mono(tokens::FS_2XS),
-            if i == 3 { tokens::TEXT_2 } else { tokens::DIM },
-        );
-    }
-    painter.text(
-        pos2(l.flow.left() + 10.0, l.flow.bottom() - 8.0),
-        Align2::LEFT_BOTTOM,
-        "wideband",
-        tokens::mono(tokens::FS_2XS),
-        tokens::MINT,
-    );
-
-    // ── strips ──────────────────────────────────────────────────────────────────────
-    strip(ui, host, l.strips[0], 0, "THRESH 1", ParamId::S1Thresh);
-    strip(ui, host, l.strips[1], 1, "THRESH 2", ParamId::S2Thresh);
-    strip(ui, host, l.strips[2], 2, "OUTPUT TRIM", ParamId::OutGain);
-
-    // ── footer: rule, lines, chips ──────────────────────────────────────────────────
-    painter.rect_filled(l.rule, tokens::R_0, tokens::RULE);
-    painter.text(
-        l.footer_left,
-        Align2::LEFT_CENTER,
-        "drag · shift fine · cmd reset · arrows step",
-        tokens::mono(tokens::FS_2XS),
-        tokens::DIM,
-    );
-    painter.text(
-        l.footer_right,
-        Align2::RIGHT_CENTER,
-        "30 fps · no lookahead",
-        tokens::mono(tokens::FS_2XS),
-        tokens::DIM,
-    );
-    chip(ui, host, l.slots[0], ParamId::Link, "LINK", tokens::MINT);
-    let hpf_label = format!("HPF {:.0}", host.hpf_hz());
-    chip(
-        ui,
-        host,
-        l.slots[1],
-        ParamId::HpfOn,
-        &hpf_label,
-        tokens::CORAL,
-    );
-
-    // ── window border last so it sits on every edge ─────────────────────────────────
+    painter.rect_filled(canvas, 0.0, tokens::CANVAS);
+    // soft-ish hard offset shadow then window
+    painter.rect_filled(l.window.translate(vec2(0.0, 6.0)), tokens::R_WIN, Color32::from_black_alpha(120));
+    painter.rect_filled(l.window, tokens::R_WIN, tokens::INK_900);
     painter.rect_stroke(
         l.window,
-        tokens::R_0,
-        Stroke::new(tokens::B_2, tokens::INK_950),
-        StrokeKind::Inside,
-    );
-}
-
-fn hero(
-    ui: &mut Ui,
-    host: &mut dyn UiHost,
-    rect: Rect,
-    index: usize,
-    label: &str,
-    id: ParamId,
-    accent: Color32,
-) {
-    let ladder = hero_ladder(rect);
-    let resp = ui.interact(
-        ladder.expand(4.0),
-        ui.scope_id().with(("hero", index)),
-        Sense::click_and_drag(),
-    );
-    let norm = host.norm(id);
-
-    let pad = 10.0;
-    apply(ui, &resp, host, id, ladder, Axis::Vertical);
-
-    let painter = ui.painter();
-    painter.rect_filled(rect, tokens::R_0, tokens::INK_800);
-    painter.rect_stroke(
-        rect,
-        tokens::R_0,
-        Stroke::new(
-            tokens::B_1,
-            if resp.hovered() { accent } else { tokens::RULE },
-        ),
+        tokens::R_WIN,
+        Stroke::new(1.0, tokens::RULE),
         StrokeKind::Inside,
     );
 
-    painter.text(
-        pos2(rect.left() + pad, rect.top() + pad),
-        Align2::LEFT_TOP,
-        label,
-        tokens::mono(tokens::FS_2XS),
-        tokens::DIM,
-    );
-    painter.extend(egui::Shape::dashed_line(
-        &[
-            pos2(rect.left() + pad, rect.top() + pad + 16.0),
-            pos2(ladder.left() - pad, rect.top() + pad + 16.0),
-        ],
-        Stroke::new(tokens::B_1, tokens::INK_500),
-        3.0,
-        3.0,
-    ));
-
-    let (min, max) = id.range();
-    painter.text(
-        pos2(rect.left() + pad, rect.center().y - 12.0),
-        Align2::LEFT_CENTER,
-        if index == 0 { "coarse" } else { "fine trim" },
-        tokens::mono(tokens::FS_2XS),
-        tokens::DIM,
-    );
-    painter.text(
-        pos2(rect.left() + pad, rect.bottom() - pad - 30.0),
-        Align2::LEFT_TOP,
-        format!("{min:.0}…{max:.0} dB"),
-        tokens::mono(tokens::FS_2XS),
-        tokens::DIM,
-    );
-    painter.text(
-        pos2(rect.left() + pad, rect.bottom() - pad),
-        Align2::LEFT_BOTTOM,
-        host.text(id),
-        tokens::bold(tokens::FS_XL),
-        accent,
-    );
-
-    let cells = CELLS_HERO;
-    let gap = 2.0;
-    let cell_h = ((ladder.height() - gap * (cells - 1) as f32) / cells as f32).max(1.0);
-    let lit = (norm * cells as f32).round() as usize;
-    for i in 0..cells {
-        let y = ladder.bottom() - (i + 1) as f32 * cell_h - i as f32 * gap;
-        let cell = Rect::from_min_size(pos2(ladder.left(), y), vec2(ladder.width(), cell_h));
-        let on = i < lit;
-        painter.rect_filled(cell, tokens::R_0, if on { accent } else { tokens::INK_600 });
-    }
-    painter.rect_stroke(
-        ladder.expand(tokens::B_1),
-        tokens::R_0,
-        Stroke::new(tokens::B_1, tokens::RULE),
-        StrokeKind::Inside,
-    );
-}
-
-fn meter(ui: &mut Ui, rect: Rect, label: &str, gr_db: f32) {
-    let painter = ui.painter();
-    painter.rect_filled(rect, tokens::R_0, tokens::INK_700);
-    painter.rect_stroke(
-        rect,
-        tokens::R_0,
-        Stroke::new(tokens::B_1, tokens::RULE),
-        StrokeKind::Inside,
-    );
-
-    let pad = 6.0;
-    painter.text(
-        pos2(rect.center().x, rect.top() + pad),
-        Align2::CENTER_TOP,
-        label,
-        tokens::mono(tokens::FS_2XS),
-        tokens::DIM,
-    );
-    painter.text(
-        pos2(rect.center().x, rect.bottom() - pad),
-        Align2::CENTER_BOTTOM,
-        format!("{:.0}", gr_db.abs()),
-        tokens::mono(tokens::FS_2XS),
-        tokens::TEXT_2,
-    );
-
-    let ladder = Rect::from_min_max(
-        pos2(rect.left() + pad + 4.0, rect.top() + 22.0),
-        pos2(rect.right() - pad - 4.0, rect.bottom() - 22.0),
-    );
-
-    let cells = CELLS_METER;
-    let gap = 2.0;
-    let cell_h = ((ladder.height() - gap * (cells - 1) as f32) / cells as f32).max(1.0);
-    let depth = (-gr_db / 30.0).clamp(0.0, 1.0);
-    let lit = (depth * cells as f32).round() as usize;
-    for i in 0..cells {
-        let y = ladder.bottom() - (i + 1) as f32 * cell_h - i as f32 * gap;
-        let cell = Rect::from_min_size(pos2(ladder.left(), y), vec2(ladder.width(), cell_h));
-        let on = i < lit;
-        let colour = if !on {
-            tokens::INK_600
-        } else if i >= cells - 4 {
-            tokens::PINK
-        } else if i >= cells - 8 {
-            tokens::YELLOW
-        } else {
-            tokens::MINT
-        };
-        painter.rect_filled(cell, tokens::R_0, colour);
-    }
-}
-
-fn strip(ui: &mut Ui, host: &mut dyn UiHost, rect: Rect, index: usize, label: &str, id: ParamId) {
-    let ladder = strip_ladder(rect);
-    let resp = ui.interact(
-        ladder.expand(4.0),
-        ui.scope_id().with(("strip", index)),
-        Sense::click_and_drag(),
-    );
-    let norm = host.norm(id);
-
-    apply(ui, &resp, host, id, ladder, Axis::Horizontal);
-
-    let painter = ui.painter();
-    let accent = if resp.hovered() {
-        tokens::CORAL
-    } else {
-        tokens::VIOLET
+    let text = |pos: Pos2, anchor: Align2, s: &str, font: egui::FontId, color: Color32| {
+        painter.text(pos, anchor, s, font, color);
     };
 
-    painter.text(
-        pos2(rect.left(), rect.center().y),
-        Align2::LEFT_CENTER,
-        label,
-        tokens::mono(tokens::FS_2XS),
+    // ── header ────────────────────────────────────────────────────────────────────────
+    phase_mark(&painter, o + vec2(32.0, 31.0), 5.5);
+    text(o + vec2(49.0, 35.0), Align2::LEFT_BOTTOM, "LUPIT", tokens::bold(13.0), tokens::TEXT);
+    text(o + vec2(105.0, 35.0), Align2::LEFT_BOTTOM, "PHASE EXPANDER", tokens::sans(10.0), tokens::DIM);
+    painter.circle_filled(o + vec2(556.0, 32.0), 2.5, tokens::GREEN);
+    text(o + vec2(564.0, 35.0), Align2::LEFT_BOTTOM, "ON", tokens::sans(9.5), tokens::DIM);
+    power_icon(&painter, o + vec2(634.0, 31.0), 9.5);
+    painter.line_segment(
+        [o + vec2(26.0, 46.0), o + vec2(654.0, 46.0)],
+        Stroke::new(1.0, tokens::RULE),
+    );
+
+    // ── transfer graph ────────────────────────────────────────────────────────────────
+    text(o + vec2(30.0, 72.0), Align2::LEFT_BOTTOM, "TRANSFER CURVE", tokens::sans(10.0), tokens::DIM);
+    painter.line_segment([o + vec2(200.0, 68.0), o + vec2(212.0, 68.0)], Stroke::new(2.0, tokens::GREEN));
+    text(o + vec2(217.0, 72.0), Align2::LEFT_BOTTOM, "OUT", tokens::sans(9.0), tokens::DIM);
+    painter.line_segment([o + vec2(242.0, 68.0), o + vec2(254.0, 68.0)], Stroke::new(1.3, tokens::INK_500));
+    text(o + vec2(259.0, 72.0), Align2::LEFT_BOTTOM, "1:1", tokens::sans(9.0), tokens::MUTED);
+    text(o + vec2(334.0, 72.0), Align2::RIGHT_BOTTOM, "● LIVE", tokens::sans(9.0), tokens::GREEN);
+
+    let plot = l.plot;
+    painter.rect_filled(plot.expand(4.0), tokens::R_SM, tokens::INK_950);
+    painter.rect_stroke(
+        plot.expand(4.0),
+        tokens::R_SM,
+        Stroke::new(1.0, tokens::RULE),
+        StrokeKind::Inside,
+    );
+    for i in 0..4 {
+        let t = i as f32 / 3.0;
+        let gx = plot.left() + t * plot.width();
+        let gy = plot.top() + t * plot.height();
+        let stroke = Stroke::new(1.0, tokens::RULE);
+        painter.line_segment([pos2(gx, plot.top()), pos2(gx, plot.bottom())], stroke);
+        painter.line_segment([pos2(plot.left(), gy), pos2(plot.right(), gy)], stroke);
+    }
+    for db in [-60.0f32, -30.0, 0.0] {
+        text(
+            pos2(plot_x(plot, db), plot.bottom() + 16.0),
+            Align2::CENTER_CENTER,
+            &format!("{}", db as i32),
+            tokens::mono(9.0),
+            tokens::MUTED,
+        );
+    }
+    for db in [0.0f32, -30.0, -60.0, -90.0] {
+        text(
+            pos2(plot.left() - 8.0, plot_y(plot, db)),
+            Align2::RIGHT_CENTER,
+            &format!("{}", db as i32),
+            tokens::mono(9.0),
+            tokens::MUTED,
+        );
+    }
+    // 1:1 diagonal
+    painter.line_segment(
+        [curve_pos(plot, -60.0, -60.0), curve_pos(plot, 0.0, 0.0)],
+        Stroke::new(1.2, tokens::INK_500),
+    );
+    let (s1t, s1f, s2t, s2f) = host_stage_params(host);
+    let mut pts = Vec::with_capacity(121);
+    for k in 0..=120 {
+        let db = -60.0 + k as f32 * 0.5;
+        let (g1, g2) = combined_gain_db(s1t, s1f, s2t, s2f, db);
+        pts.push(curve_pos(plot, db, db + g1 + g2));
+    }
+    painter.add(Shape::line(
+        pts.clone(),
+        Stroke::new(5.0, Color32::from_rgba_unmultiplied(0x62, 0xe0, 0xad, 28)),
+    ));
+    painter.add(Shape::line(pts, Stroke::new(2.0, tokens::GREEN)));
+
+    // live operating point
+    let live_in = meters.in_db;
+    let live_out = live_in + meters.gr1_db + meters.gr2_db;
+    let dot = curve_pos(
+        plot,
+        live_in.clamp(-60.0, 0.0),
+        live_out.clamp(-90.0, 0.0),
+    );
+    let guide = Stroke::new(1.0, tokens::GREEN_DIM);
+    painter.line_segment([pos2(dot.x, plot.top()), pos2(dot.x, plot.bottom())], guide);
+    painter.line_segment([pos2(plot.left(), dot.y), pos2(plot.right(), dot.y)], guide);
+    painter.circle_stroke(dot, 10.0, Stroke::new(1.0, tokens::GREEN_DIM));
+    painter.circle_filled(dot, 5.5, tokens::GREEN);
+    painter.circle_stroke(dot, 5.5, Stroke::new(1.5, tokens::INK_900));
+    text(
+        plot.left_top() + vec2(6.0, 18.0),
+        Align2::LEFT_BOTTOM,
+        &format!("IN {:.1}   OUT {:.1}", live_in.clamp(-99.0, 99.0), live_out),
+        tokens::mono(9.0),
         tokens::DIM,
     );
 
-    let cells = CELLS_STRIP;
-    let gap = 2.0;
-    let cell_w = ((ladder.width() - gap * (cells - 1) as f32) / cells as f32).max(1.0);
-    let lit = (norm * cells as f32).round() as usize;
-    for i in 0..cells {
-        let x = ladder.left() + i as f32 * (cell_w + gap);
-        let cell = Rect::from_min_size(pos2(x, ladder.top()), vec2(cell_w, ladder.height()));
-        painter.rect_filled(
-            cell,
-            tokens::R_0,
-            if i < lit { accent } else { tokens::INK_600 },
+    // draggable threshold handles on the curve
+    for (id, threshold) in [(ParamId::S1Thresh, s1t), (ParamId::S2Thresh, s2t)] {
+        let (g1, g2) = combined_gain_db(s1t, s1f, s2t, s2f, threshold);
+        let p = curve_pos(plot, threshold, threshold + g1 + g2);
+        let hit = Rect::from_center_size(p, Vec2::splat(22.0));
+        let resp = ui.interact(hit, ui.scope_id().with(("handle", id as usize)), Sense::click_and_drag());
+        apply(ui, &resp, host, id, plot, Axis::Horizontal);
+        let hovered = resp.hovered() || resp.dragged();
+        painter.circle_filled(p, 5.5, tokens::INK_900);
+        painter.circle_stroke(
+            p,
+            5.5,
+            Stroke::new(1.3, if hovered { tokens::TEXT } else { tokens::TEXT_2 }),
+        );
+        painter.circle_filled(p, 1.8, tokens::GREEN);
+    }
+    // subtle separator between graph and stage strips
+    painter.line_segment(
+        [o + vec2(356.0, 60.0), o + vec2(356.0, 334.0)],
+        Stroke::new(1.0, tokens::RULE),
+    );
+
+    // ── stage strips ─────────────────────────────────────────────────────────────────
+    stage(
+        ui, host, &l, 0, "STAGE 1", "COARSE", ParamId::S1Floor, ParamId::S1Thresh,
+        tokens::GREEN, tokens::GREEN_DIM, meters.gr1_db,
+    );
+    stage(
+        ui, host, &l, 1, "STAGE 2", "FINE TRIM", ParamId::S2Floor, ParamId::S2Thresh,
+        tokens::BLUE, tokens::BLUE_DIM, meters.gr2_db,
+    );
+
+    // ── dock ─────────────────────────────────────────────────────────────────────────
+    painter.line_segment(
+        [o + vec2(28.0, 350.0), o + vec2(652.0, 350.0)],
+        Stroke::new(1.0, tokens::RULE),
+    );
+    text(o + vec2(30.0, 392.0), Align2::LEFT_BOTTOM, "OUTPUT TRIM", tokens::sans(10.0), tokens::DIM);
+    let norm = host.norm(ParamId::OutGain);
+    let out = l.output_track;
+    let resp = ui.interact(l.output_hit, ui.scope_id().with(("output", 0)), Sense::click_and_drag());
+    apply(ui, &resp, host, ParamId::OutGain, out, Axis::Horizontal);
+    painter.rect_filled(out, tokens::R_TRACK, tokens::INK_700);
+    let center_x = out.center().x;
+    painter.line_segment(
+        [pos2(center_x, out.top() - 6.0), pos2(center_x, out.bottom() + 6.0)],
+        Stroke::new(1.0, tokens::INK_500),
+    );
+    let knob = pos2(out.left() + norm * out.width(), out.center().y);
+    knob_circle(&painter, knob, 8.5);
+    text(
+        o + vec2(450.0, 392.0),
+        Align2::RIGHT_BOTTOM,
+        &host.text(ParamId::OutGain),
+        tokens::mono(10.0),
+        tokens::TEXT,
+    );
+
+    // plain text toggles, no boxes
+    for (i, (id, label)) in [
+        (ParamId::Link, "LINK".to_string()),
+        (ParamId::HpfOn, format!("HPF {:.0} Hz", host.hpf_hz())),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let rect = l.toggles[i];
+        let resp = ui.interact(rect, ui.scope_id().with(("toggle", id as usize)), Sense::click());
+        if resp.clicked() {
+            host.toggle(id);
+        }
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        let on = host.on(id);
+        let bx = rect.left();
+        painter.circle_filled(
+            pos2(bx + 13.0, rect.center().y),
+            3.2,
+            if on { tokens::GREEN } else { tokens::MUTED },
+        );
+        text(
+            pos2(bx + 22.0, rect.center().y),
+            Align2::LEFT_CENTER,
+            &label,
+            tokens::sans(9.5),
+            if on { tokens::TEXT } else { tokens::MUTED },
         );
     }
 
-    painter.text(
-        pos2(rect.right(), rect.center().y),
-        Align2::RIGHT_CENTER,
-        host.text(id),
-        tokens::mono(tokens::FS_XS),
-        tokens::TEXT_2,
-    );
+    let _ = l.dock_y;
 }
 
-fn chip(ui: &mut Ui, host: &mut dyn UiHost, rect: Rect, id: ParamId, label: &str, accent: Color32) {
-    let resp = ui.interact(
-        rect,
-        ui.scope_id().with(("chip", id as usize)),
-        Sense::click(),
+#[allow(clippy::too_many_arguments)]
+fn stage(
+    ui: &mut Ui,
+    host: &mut dyn UiHost,
+    l: &Layout,
+    index: usize,
+    title: &str,
+    role: &str,
+    floor_id: ParamId,
+    thresh_id: ParamId,
+    accent: Color32,
+    accent_dim: Color32,
+    gr_db: f32,
+) {
+    let painter = ui.painter().clone();
+    let o = l.canvas.min;
+    let cx = l.stages[index].left();
+    let dot_c = o + vec2(cx + 4.0, 68.0);
+    painter.circle_filled(dot_c, 2.6, accent);
+    painter.text(o + vec2(cx + 12.0, 72.0), Align2::LEFT_BOTTOM, title, tokens::sans(10.0), tokens::TEXT);
+    painter.text(o + vec2(cx + 118.0, 72.0), Align2::RIGHT_BOTTOM, role, tokens::sans(8.5), tokens::MUTED);
+    painter.text(o + vec2(cx + 4.0, 102.0), Align2::LEFT_BOTTOM, "FLOOR", tokens::sans(9.5), tokens::DIM);
+    painter.text(
+        o + vec2(cx + 4.0, 130.0),
+        Align2::LEFT_BOTTOM,
+        host.text(floor_id),
+        tokens::bold(21.0),
+        tokens::TEXT,
     );
-    if resp.clicked() {
-        host.toggle(id);
-    }
-    if resp.hovered() {
-        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-    }
 
-    let on = host.on(id);
-    let painter = ui.painter();
+    // floor fader
+    let rail = l.floor_rail[index];
+    let fx = rail.center().x;
+    let (top, bottom) = (rail.top(), rail.bottom());
+    let norm = host.norm(floor_id);
+    let resp = ui.interact(l.floor_hit[index], ui.scope_id().with(("floor", index)), Sense::click_and_drag());
+    apply(ui, &resp, host, floor_id, rail, Axis::Vertical);
+    for k in 0..5 {
+        let ty = top + k as f32 * (bottom - top) / 4.0;
+        painter.line_segment(
+            [pos2(fx - 16.0, ty), pos2(fx - 11.0, ty)],
+            Stroke::new(1.0, tokens::INK_500),
+        );
+    }
     painter.rect_filled(
-        rect,
-        tokens::R_0,
-        if on { tokens::INK_700 } else { tokens::INK_800 },
+        Rect::from_min_max(pos2(fx - 2.0, top), pos2(fx + 2.0, bottom)),
+        2.0,
+        tokens::INK_700,
     );
+    let fy = bottom - norm * (bottom - top);
+    painter.rect_filled(
+        Rect::from_min_max(pos2(fx - 2.0, fy), pos2(fx + 2.0, bottom)),
+        2.0,
+        accent_dim,
+    );
+    knob_circle(&painter, pos2(fx, fy), 9.0);
+
+    // GR meter
+    let meter = l.gr_meter[index];
+    let mx = meter.center().x;
     painter.rect_stroke(
-        rect,
-        tokens::R_0,
-        Stroke::new(tokens::B_1, if on { accent } else { tokens::RULE }),
+        meter,
+        5.0,
+        Stroke::new(1.0, tokens::RULE),
         StrokeKind::Inside,
     );
+    let inner = meter.shrink2(vec2(3.0, 2.0));
+    painter.rect_filled(inner, 3.0, tokens::INK_700);
+    let depth = (-gr_db / 30.0).clamp(0.0, 1.0);
+    let fill_h = (depth * (inner.height() - 2.0)).max(0.0);
+    if fill_h > 0.0 {
+        let fill = Rect::from_min_max(
+            pos2(inner.left(), inner.bottom() - fill_h),
+            inner.max,
+        );
+        painter.rect_filled(fill, 3.0, tokens::GREEN);
+    }
+    painter.text(o + vec2(mx, 274.0), Align2::CENTER_BOTTOM, "GR", tokens::sans(8.5), tokens::MUTED);
     painter.text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        label,
-        tokens::bold(tokens::FS_2XS),
-        if on { accent } else { tokens::DIM },
+        o + vec2(mx, 288.0),
+        Align2::CENTER_BOTTOM,
+        format!("{:.1}", gr_db),
+        tokens::mono(9.5),
+        tokens::GREEN,
+    );
+
+    // threshold slider
+    painter.text(o + vec2(cx + 4.0, 316.0), Align2::LEFT_BOTTOM, "THRESH", tokens::sans(8.5), tokens::DIM);
+    painter.text(
+        o + vec2(cx + 118.0, 316.0),
+        Align2::RIGHT_BOTTOM,
+        host.text(thresh_id),
+        tokens::mono(9.0),
+        tokens::TEXT_2,
+    );
+    let track = l.thresh_track[index];
+    let tresp = ui.interact(l.thresh_hit[index], ui.scope_id().with(("thresh", index)), Sense::click_and_drag());
+    apply(ui, &tresp, host, thresh_id, track, Axis::Horizontal);
+    let tnorm = host.norm(thresh_id);
+    painter.rect_filled(track, 1.5, tokens::INK_700);
+    let thx = track.left() + tnorm * track.width();
+    painter.rect_filled(
+        Rect::from_min_max(track.min, pos2(thx, track.bottom())),
+        1.5,
+        accent_dim,
+    );
+    knob_circle(&painter, pos2(thx, track.center().y), 5.0);
+}
+
+fn knob_circle(painter: &egui::Painter, center: Pos2, radius: f32) {
+    painter.circle_filled(center + vec2(0.0, 1.5), radius + 1.5, Color32::from_black_alpha(90));
+    painter.circle_filled(center, radius, tokens::KNOB);
+    painter.circle_stroke(center, radius, Stroke::new(1.2, tokens::INK_950));
+    painter.circle_filled(center, (radius * 0.24).max(1.5), tokens::KNOB_DOT);
+}
+
+fn phase_mark(painter: &egui::Painter, center: Pos2, r: f32) {
+    painter.circle_stroke(center, r, Stroke::new(1.0, tokens::INK_500));
+    let arc = |a0: f32, a1: f32| -> Vec<Pos2> {
+        let n = 14;
+        let mut pts = Vec::with_capacity(n + 1);
+        pts.push(center);
+        for i in 0..=n {
+            let t = i as f32 / n as f32;
+            let a = a0 + (a1 - a0) * t;
+            pts.push(center + vec2(a.cos(), a.sin()) * (r - 1.2));
+        }
+        pts
+    };
+    painter.add(Shape::convex_polygon(
+        arc(std::f32::consts::FRAC_PI_2, 3.0 * std::f32::consts::FRAC_PI_2),
+        tokens::GREEN,
+        Stroke::NONE,
+    ));
+    painter.add(Shape::convex_polygon(
+        arc(-std::f32::consts::FRAC_PI_2, std::f32::consts::FRAC_PI_2),
+        tokens::BLUE,
+        Stroke::NONE,
+    ));
+}
+
+fn power_icon(painter: &egui::Painter, center: Pos2, r: f32) {
+    painter.circle_stroke(center, r, Stroke::new(1.0, tokens::INK_500));
+    let n = 12;
+    let mut pts = Vec::new();
+    for i in 0..=n {
+        let a = -std::f32::consts::FRAC_PI_4 + i as f32 / n as f32 * 1.5 * std::f32::consts::PI;
+        pts.push(center + vec2(a.cos(), a.sin()) * (r * 0.5));
+    }
+    painter.add(Shape::line(pts, Stroke::new(1.3, tokens::GREEN)));
+    painter.line_segment(
+        [center + vec2(0.0, -r * 0.4), center + vec2(0.0, 0.0)],
+        Stroke::new(1.3, tokens::GREEN),
     );
 }
 
-// ── plugin editor ────────────────────────────────────────────────────────────────────
+// ── plugin editor ─────────────────────────────────────────────────────────────────────
 
 pub struct LupitEditor {
     params: Arc<LupitParams>,
@@ -768,10 +760,11 @@ impl NiceEguiApp for LupitEditor {
             MeterPair {
                 gr1_db: self.meters.gr1.load(std::sync::atomic::Ordering::Relaxed),
                 gr2_db: self.meters.gr2.load(std::sync::atomic::Ordering::Relaxed),
+                in_db: self.meters.in_db.load(std::sync::atomic::Ordering::Relaxed),
             },
         );
         ui.ctx()
-            .request_repaint_after(Duration::from_millis(tokens::SNAP_MS));
+            .request_repaint_after(Duration::from_millis(33));
     }
 
     fn editor_closed(&mut self) {
@@ -872,7 +865,6 @@ impl UiHost for PluginHost<'_> {
 
 // ── preview / test host ──────────────────────────────────────────────────────────────
 
-/// Plain-float host used by `cargo run --example preview` and the interaction tests.
 #[allow(dead_code)]
 pub struct PreviewHost {
     norm: [f32; ParamId::COUNT],
