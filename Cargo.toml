@@ -15,6 +15,7 @@ nice-plug = { version = "0.4.2", features = ["vst3"] }
 nice-plug-egui = "0.6.0"
 egui = "0.37"
 egui_kittest = { version = "0.37", features = ["wgpu"], optional = true }
+rune = { git = "https://github.com/anomalyco/rune", rev = "b1de20d20882d32aeaf7be6b646fb0d399c9e357", optional = true }
 
 [dev-dependencies]
 image = { version = "0.25", default-features = false, features = ["png"] }
@@ -26,10 +27,16 @@ libloading = "0.8"
 standalone = ["nice-plug/standalone"]
 # Off-screen renderer for `cargo run --example preview --features preview`.
 preview = ["dep:egui_kittest"]
+# Experimental native GPU UI powered by anomalyco/rune (headless snap + LayerHost-ready AppSpec).
+rune-ui = ["dep:rune"]
 
 [[example]]
 name = "preview"
 required-features = ["preview"]
+
+[[example]]
+name = "rune_preview"
+required-features = ["rune-ui"]
 
 [profile.release]
 lto = "thin"

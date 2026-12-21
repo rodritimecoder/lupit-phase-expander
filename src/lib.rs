@@ -6,6 +6,8 @@
 pub mod dsp;
 pub mod editor;
 mod params;
+#[cfg(feature = "rune-ui")]
+pub mod rune_ui;
 pub mod tokens;
 
 use dsp::LupitDsp;
