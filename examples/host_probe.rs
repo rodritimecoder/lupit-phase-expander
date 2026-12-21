@@ -248,8 +248,8 @@ fn main() {
             failures.push(format!("loud tone was changed by {db:+.2} dB"));
         }
 
-        // 3 · a quiet tone is pulled down by the default floors (-14 dB and -10 dB)
-        let quiet_amp = 1.0e-3f32;
+        // 3 · a quiet tone below the default floors (-40 / -50 dB) is deeply phase-cancelled
+        let quiet_amp = 1.0e-3f32; // -60 dBFS
         let quiet_offset = (8 + 64) * frames;
         for block in 0..96 {
             for i in 0..frames {
@@ -266,12 +266,11 @@ fn main() {
                 &mut output_buf,
             );
         }
-        let quiet_db = 20.0 * (rms(&out_left[frames / 2..]) / rms(&left[frames / 2..])).log10();
-        let expected = -24.0f32;
-        println!("expansion          status={status} gain={quiet_db:+.3} dB (floors sum to {expected:+.1})");
-        if !ok_status(status) || quiet_db > -12.0 || (quiet_db - expected).abs() > 3.0 {
+        let quiet_db = 20.0 * (rms(&out_left[frames / 2..]) / rms(&left[frames / 2..])).max(1e-9).log10();
+        println!("expansion          status={status} gain={quiet_db:+.2} dB (full cancellation < -40 dB)");
+        if !ok_status(status) || quiet_db > -40.0 {
             failures.push(format!(
-                "a -60 dBFS tone was changed by {quiet_db:+.2} dB, expected about {expected:+.1} dB"
+                "a -60 dBFS tone was changed by {quiet_db:+.2} dB, expected < -40 dB"
             ));
         }
 

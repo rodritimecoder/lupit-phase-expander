@@ -2,7 +2,7 @@
 //!
 //! `cargo run --release --example measure`
 
-use lupit_phase_expander::dsp::{gain_to_db, target_gr_db, DspParams, LupitDsp};
+use lupit_phase_expander::dsp::{db_to_gain, gain_to_db, stage_net_gain, DspParams, LupitDsp};
 
 const FS: f32 = 48_000.0;
 
@@ -23,9 +23,11 @@ fn main() {
     // ── 1 · zero latency: the first sample already responds ──────────────────────────
     {
         let mut dsp = LupitDsp::new(FS);
-        let mut params = DspParams::default();
-        params.stage1.threshold_db = -60.0;
-        params.stage2.threshold_db = -60.0;
+        let params = DspParams {
+            stage1_db: -72.0,
+            stage2_db: -72.0,
+            ..Default::default()
+        };
         let mut input = vec![0.0f32; 64];
         input[0] = 0.5;
         let out = process(&mut dsp, &params, &input);
@@ -40,28 +42,30 @@ fn main() {
         }
     }
 
-    // ── 2 · silence clamps at the sum of both floors ─────────────────────────────────
-    println!("\n  floor 1   floor 2   measured   expected");
-    for (floor1, floor2) in [(-14.0f32, -10.0f32), (-24.0, -6.0), (-40.0, -2.0)] {
+    // ── 2 · noise below Stage 1 & Stage 2 thresholds cancels deeply ──────────────────
+    println!("\n  stage 1   stage 2   input      measured");
+    for (s1, s2, in_db) in [(-40.0f32, -50.0f32, -45.0f32), (-32.0, -42.0, -40.0), (-54.0, -62.0, -60.0)] {
         let mut dsp = LupitDsp::new(FS);
-        let mut params = DspParams::default();
-        params.stage1.floor_db = floor1;
-        params.stage2.floor_db = floor2;
-        params.sc_hpf_on = false;
+        let params = DspParams {
+            stage1_db: s1,
+            stage2_db: s2,
+            sc_hpf_on: false,
+            ..Default::default()
+        };
 
-        let input = vec![1.0e-4f32; 96_000];
+        let amp = db_to_gain(in_db);
+        let input = vec![amp; 96_000];
         let out = process(&mut dsp, &params, &input);
         let tail = &out[out.len() / 2..];
         let measured = gain_to_db(rms(tail) / rms(&input[..]));
-        let expected = floor1 + floor2;
-        let ok = (measured - expected).abs() < 1.5;
+        let ok = measured < -60.0;
         println!(
-            "  {floor1:6.1}   {floor2:6.1}   {measured:7.2} dB   {expected:7.2} dB{}",
+            "  {s1:6.1}   {s2:6.1}   {in_db:6.1} dB   {measured:7.2} dB{}",
             if ok { "" } else { "  FAIL" }
         );
         if !ok {
             failures.push(format!(
-                "floors {floor1}/{floor2} measured {measured:.2} dB, expected {expected:.2} dB"
+                "thresholds {s1}/{s2} on {in_db} dB input measured {measured:.2} dB (expected < -60 dB)"
             ));
         }
     }
@@ -109,25 +113,27 @@ fn main() {
         }
     }
 
-    // ── 5 · the knee is continuous ───────────────────────────────────────────────────
+    // ── 5 · the Utility glide curve is smooth and monotonic ──────────────────────────
     {
-        let mut params = DspParams::default();
-        params.stage1.knee_db = 6.0;
         let mut worst: f32 = 0.0;
-        let mut previous = target_gr_db(&params.stage1, -72.0);
+        let mut previous = stage_net_gain(-40.0, db_to_gain(-72.0));
         for step in 1..=14_400 {
             let db = -72.0 + step as f32 * 0.005;
-            let gr = target_gr_db(&params.stage1, db);
-            worst = worst.max((gr - previous).abs());
-            previous = gr;
+            let g = stage_net_gain(-40.0, db_to_gain(db));
+            worst = worst.max((g - previous).abs());
+            if g + 1e-6 < previous {
+                failures.push(format!("curve dipped at {db:.3} dB: {previous} -> {g}"));
+                break;
+            }
+            previous = g;
         }
-        let ok = worst < 0.04;
+        let ok = worst < 0.01;
         println!(
-            "knee continuity    worst step {worst:.4} dB over 0.005 dB{}",
+            "curve continuity   worst step {worst:.6} over 0.005 dB{}",
             if ok { "" } else { "  FAIL" }
         );
         if !ok {
-            failures.push(format!("knee step of {worst:.4} dB"));
+            failures.push(format!("curve step of {worst:.6}"));
         }
     }
 

@@ -1,33 +1,38 @@
-//! Studio-dark tokens for the Bertom-inspired editor.
+//! Studio-dark tokens with an Ableton-inspired flat layout.
 //!
-//! Flat graphite surface, one signal accent (green), white/silver handles, and a single blue
-//! stage-2 cue. Values are checked for text contrast in the tests below.
+//! Graphite device frame, deep recessed display, cyan/blue transfer curve, amber/orange
+//! gain-reduction & active threshold indicators, and green level meters. Values are checked
+//! for text contrast in the tests below.
 
 use egui::{Color32, FontData, FontDefinitions, FontFamily, FontId};
 use std::sync::{Arc, LazyLock};
 
 // ── surfaces ──────────────────────────────────────────────────────────────────────────
-pub const CANVAS: Color32 = Color32::from_rgb(0x05, 0x07, 0x0a);
-pub const INK_900: Color32 = Color32::from_rgb(0x0b, 0x0e, 0x13);
-pub const INK_950: Color32 = Color32::from_rgb(0x08, 0x0b, 0x0f);
-pub const INK_800: Color32 = Color32::from_rgb(0x11, 0x15, 0x1b);
-pub const INK_700: Color32 = Color32::from_rgb(0x14, 0x1a, 0x22);
-pub const INK_600: Color32 = Color32::from_rgb(0x1a, 0x22, 0x2c);
-pub const INK_500: Color32 = Color32::from_rgb(0x28, 0x32, 0x3e);
+pub const CANVAS: Color32 = Color32::from_rgb(0x09, 0x0b, 0x0e);
+pub const INK_900: Color32 = Color32::from_rgb(0x13, 0x16, 0x1b); // device frame / bezel
+pub const INK_950: Color32 = Color32::from_rgb(0x0a, 0x0d, 0x12); // deep recessed display
+pub const INK_800: Color32 = Color32::from_rgb(0x1d, 0x21, 0x29); // header / button fill
+pub const INK_700: Color32 = Color32::from_rgb(0x23, 0x28, 0x32); // meter well / knob track
+pub const INK_600: Color32 = Color32::from_rgb(0x2a, 0x30, 0x3b); // rules / display frame
+pub const INK_500: Color32 = Color32::from_rgb(0x3a, 0x42, 0x50); // subtle ticks / 1:1 line
 pub const RULE: Color32 = INK_600;
+pub const DISPLAY_GRID: Color32 = Color32::from_rgb(0x18, 0x1e, 0x27);
+pub const DISPLAY_GRID_MAJ: Color32 = Color32::from_rgb(0x22, 0x2a, 0x36);
 
 // ── text ──────────────────────────────────────────────────────────────────────────────
-pub const TEXT: Color32 = Color32::from_rgb(0xe9, 0xed, 0xf2);
-pub const TEXT_2: Color32 = Color32::from_rgb(0xb6, 0xc0, 0xcc);
-pub const DIM: Color32 = Color32::from_rgb(0x8a, 0x95, 0xa5);
-pub const MUTED: Color32 = Color32::from_rgb(0x7f, 0x8b, 0x9c);
+pub const TEXT: Color32 = Color32::from_rgb(0xf2, 0xf5, 0xf9);
+pub const TEXT_2: Color32 = Color32::from_rgb(0xbc, 0xc6, 0xd4);
+pub const DIM: Color32 = Color32::from_rgb(0x93, 0x9f, 0xb0);
+pub const MUTED: Color32 = Color32::from_rgb(0x88, 0x94, 0xa5);
 
 // ── signal accents ────────────────────────────────────────────────────────────────────
-pub const GREEN: Color32 = Color32::from_rgb(0x62, 0xe0, 0xad);
-pub const GREEN_DIM: Color32 = Color32::from_rgb(0x2e, 0x8a, 0x6c);
-pub const GREEN_DEEP: Color32 = Color32::from_rgb(0x12, 0x33, 0x26);
-pub const BLUE: Color32 = Color32::from_rgb(0x6a, 0xa8, 0xe8);
-pub const BLUE_DIM: Color32 = Color32::from_rgb(0x2f, 0x5b, 0x8a);
+pub const GREEN: Color32 = Color32::from_rgb(0x52, 0xe5, 0x8f); // level meters & active LED
+pub const GREEN_DIM: Color32 = Color32::from_rgb(0x36, 0xa8, 0x6e);
+pub const GREEN_DEEP: Color32 = Color32::from_rgb(0x10, 0x33, 0x20);
+pub const BLUE: Color32 = Color32::from_rgb(0x63, 0xc7, 0xf5); // Ableton-style cyan/blue curve
+pub const BLUE_DIM: Color32 = Color32::from_rgb(0x2b, 0x62, 0x82);
+pub const AMBER: Color32 = Color32::from_rgb(0xff, 0xa7, 0x3b); // Ableton GR bar & live ball
+pub const AMBER_DIM: Color32 = Color32::from_rgb(0x8a, 0x58, 0x1c);
 pub const KNOB: Color32 = Color32::from_rgb(0xd9, 0xe0, 0xe9);
 pub const KNOB_DOT: Color32 = Color32::from_rgb(0x7b, 0x87, 0x97);
 

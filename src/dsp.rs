@@ -1,17 +1,36 @@
-//! Dual-stage phase-inversion expander.
+//! Dual-stage Ableton-style phase-inversion expander.
 //!
-//! Ported from `legacy-juce/LupitDspCore.h`. The signal path is deliberately wideband: the
-//! detector is high-passed, the audio is not. Two identical expanders run in series, each one
-//! computing an anti-phase cancellation coefficient and applying it as a plain gain:
+//! Models Lupit's two-rack Ableton Live 11 chain in pure zero-latency time-domain DSP:
+//! each stage runs a dry pass-through in parallel with a phase-inverted copy whose gain is
+//! driven inversely by a fast-attack Envelope Follower (`0.5 ms` rise / `50 ms` fall) through
+//! Ableton Live 11's calibrated Utility Gain taper (`u^3.6`, `0% = -inf`, `50% = 0.0 dB`):
 //!
 //! ```text
-//! y[n] = x[n] + (-1 * x[n] * G_inv[n]) = x[n] * (1 - G_inv[n]) = x[n] * G_net[n]
+//! y[n] = x[n] + (-1 * x[n] * G_inv[n]) = x[n] * (1 - G_inv[n])
 //! ```
 //!
-//! Everything here is allocation-free and per-sample.
+//! Each stage takes a single control — its noise-floor threshold (`stage1_db`, `stage2_db`):
+//! - At or below the knob's dB level, the inverted Utility hits `0.0 dB` (`G_inv = 1.0`) for
+//!   full phase cancellation.
+//! - Above it, the Utility glides smoothly over Ableton's `28 dB` window down to `-inf dB`
+//!   (`G_inv = 0.0`), leaving active speech 100% dry and untouched.
+//!
+//! Everything here is allocation-free, per-sample, and strictly 0 samples latency.
 
 /// Anything at or below this is treated as silence.
 pub const SILENCE_DB: f32 = -120.0;
+
+/// Calibrated Ableton Live 11 Utility Gain exponent (`0% = -inf`, `50% = 0.0 dB`).
+pub const UTILITY_EXP: f32 = 3.6;
+
+/// Resting Envelope Follower map endpoint (Lupit's `52%`, clamped cleanly at `50%` = `0.0 dB`
+/// so silence achieves exact phase cancellation without overshooting polarity).
+pub const MAP_REST_NORM: f32 = 0.52;
+pub const UTILITY_UNITY_NORM: f32 = 0.50;
+
+/// Smooth glide window from full phase cancellation (`floor_db`) to 100% dry voice
+/// (`floor_db + GLIDE_WINDOW_DB`). Matches Ableton's `52% -> 0%` envelope sweep.
+pub const GLIDE_WINDOW_DB: f32 = 28.0;
 
 #[inline]
 pub fn db_to_gain(db: f32) -> f32 {
@@ -27,27 +46,12 @@ pub fn gain_to_db(gain: f32) -> f32 {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct StageParams {
-    pub threshold_db: f32,
-    pub floor_db: f32,
-    pub ratio: f32,
-    pub attack_ms: f32,
-    pub release_ms: f32,
-    pub knee_db: f32,
-}
-
-impl Default for StageParams {
-    fn default() -> Self {
-        Self {
-            threshold_db: -32.0,
-            floor_db: -14.0,
-            ratio: 3.0,
-            attack_ms: 1.5,
-            release_ms: 80.0,
-            knee_db: 4.0,
-        }
-    }
+/// Calibrated Ableton Live 11 Utility linear gain for normalized knob position `norm in [0, 0.5]`.
+/// `0.0 -> 0.0 (-inf dB)`, `0.5 -> 1.0 (0.0 dB)`.
+#[inline]
+pub fn ableton_utility_gain(norm: f32) -> f32 {
+    let n = norm.clamp(0.0, UTILITY_UNITY_NORM);
+    (n * 2.0).powf(UTILITY_EXP)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -55,8 +59,10 @@ pub struct DspParams {
     pub sc_hpf_on: bool,
     pub sc_hpf_hz: f32,
     pub stereo_link: bool,
-    pub stage1: StageParams,
-    pub stage2: StageParams,
+    /// Stage 1 noise-floor threshold (dBFS). Set slightly above your mic's noise floor.
+    pub stage1_db: f32,
+    /// Stage 2 cleanup threshold (dBFS). Set slightly above the residual after Stage 1.
+    pub stage2_db: f32,
     pub output_db: f32,
 }
 
@@ -66,83 +72,64 @@ impl Default for DspParams {
             sc_hpf_on: true,
             sc_hpf_hz: 90.0,
             stereo_link: true,
-            stage1: StageParams::default(),
-            stage2: StageParams {
-                threshold_db: -42.0,
-                floor_db: -10.0,
-                ratio: 2.0,
-                attack_ms: 4.0,
-                release_ms: 160.0,
-                knee_db: 6.0,
-            },
+            stage1_db: -40.0,
+            stage2_db: -50.0,
             output_db: 0.0,
         }
     }
 }
 
-/// Static transfer curve: gain reduction in dB for a detector level in dB.
-///
-/// `0` above the knee, a quadratic join inside the knee, and `ratio - 1` dB per dB below it,
-/// clamped at `floor_db`.
-pub fn target_gr_db(p: &StageParams, detector_db: f32) -> f32 {
-    let slope = p.ratio.max(1.0) - 1.0;
-    let knee = p.knee_db.max(0.0);
-    let half = knee * 0.5;
-
-    if knee <= 0.0 || detector_db >= p.threshold_db + half {
-        if detector_db >= p.threshold_db {
-            return 0.0;
-        }
-        return (detector_db - p.threshold_db)
-            .mul_add(slope, 0.0)
-            .max(p.floor_db);
-    }
-
-    if detector_db <= p.threshold_db - half {
-        return (detector_db - p.threshold_db)
-            .mul_add(slope, 0.0)
-            .max(p.floor_db);
-    }
-
-    // x runs 0..knee from the bottom edge of the knee to the top edge. At x = 0 the curve
-    // must equal the linear branch, at x = knee it must reach 0 with the same slope.
-    let x = detector_db - p.threshold_db + half;
-    let gr = slope * (x * x - knee * knee) / (2.0 * knee);
-    gr.max(p.floor_db)
+/// Static linear net gain `(1 - G_inv)` of one Lupit stage for a detector level in linear units.
+#[inline]
+pub fn stage_net_gain(floor_db: f32, det_lin: f32) -> f32 {
+    let open_lin = db_to_gain(floor_db + GLIDE_WINDOW_DB).max(1.0e-7);
+    let env = (det_lin / open_lin).clamp(0.0, 1.0);
+    let util_norm = (MAP_REST_NORM * (1.0 - env)).min(UTILITY_UNITY_NORM);
+    let g_inv = ableton_utility_gain(util_norm);
+    (1.0 - g_inv).clamp(0.0, 1.0)
 }
 
-/// One expander stage: peak detector with separate attack/release, then a smoothed gain.
+/// Static gain reduction in dB (`<= 0.0`) of one Lupit stage for a detector level in dBFS.
+pub fn stage_gr_db(floor_db: f32, detector_db: f32) -> f32 {
+    gain_to_db(stage_net_gain(floor_db, db_to_gain(detector_db)))
+}
+
+/// One Lupit phase-inversion stage: fast-attack Envelope Follower (`0.5 ms` rise / `50 ms` fall)
+/// driving an inverted Utility gain with `1.5 ms` anti-zipper smoothing.
 pub struct Stage {
-    params: StageParams,
+    floor_db: f32,
     att_coeff: f32,
-    rel_coeff: f32,
+    fall_coeff: f32,
     smooth_coeff: f32,
-    env_db: f32,
-    gain: f32,
+    env: f32,
+    g_inv: f32,
 }
 
 impl Stage {
-    /// Gain changes are smoothed over 0.5 ms. Raw peak tracking would modulate vowels at the
-    /// fundamental rate and buzz.
-    const GAIN_SMOOTH_MS: f32 = 0.5;
+    /// Fast upward tracking (`0.5 ms`) preserves initial word transients without chopping.
+    const RISE_MS: f32 = 0.5;
+    /// Smooth downward decay (`50 ms`, matching Ableton Envelope Follower `Fall 2.00%`).
+    const FALL_MS: f32 = 50.0;
+    /// Utility anti-zipper gain smoother (`1.5 ms`).
+    const SMOOTH_MS: f32 = 1.5;
 
     pub fn new(sample_rate: f32) -> Self {
         let mut stage = Self {
-            params: StageParams::default(),
+            floor_db: -40.0,
             att_coeff: 0.0,
-            rel_coeff: 0.0,
+            fall_coeff: 0.0,
             smooth_coeff: 0.0,
-            env_db: SILENCE_DB,
-            gain: 1.0,
+            env: 0.0,
+            g_inv: 0.0,
         };
         stage.set_sample_rate(sample_rate);
         stage
     }
 
     pub fn set_sample_rate(&mut self, sample_rate: f32) {
-        self.att_coeff = Self::coeff(sample_rate, self.params.attack_ms);
-        self.rel_coeff = Self::coeff(sample_rate, self.params.release_ms);
-        self.smooth_coeff = Self::coeff(sample_rate, Self::GAIN_SMOOTH_MS);
+        self.att_coeff = Self::coeff(sample_rate, Self::RISE_MS);
+        self.fall_coeff = Self::coeff(sample_rate, Self::FALL_MS);
+        self.smooth_coeff = Self::coeff(sample_rate, Self::SMOOTH_MS);
     }
 
     #[inline]
@@ -150,34 +137,39 @@ impl Stage {
         (-1.0 / (sample_rate * (ms * 0.001).max(1.0e-4))).exp()
     }
 
-    pub fn set_params(&mut self, params: StageParams, sample_rate: f32) {
-        self.params = params;
-        self.set_sample_rate(sample_rate);
+    pub fn set_floor_db(&mut self, floor_db: f32) {
+        self.floor_db = floor_db;
     }
 
     pub fn reset(&mut self) {
-        self.env_db = SILENCE_DB;
-        self.gain = 1.0;
+        self.env = 0.0;
+        self.g_inv = 0.0;
     }
 
-    /// Feeds one detector sample and returns the linear gain for this sample.
+    /// Feeds one rectified detector sample and returns the smoothed inverted-Utility gain `G_inv`.
+    #[inline]
+    pub fn process_inv_gain(&mut self, detector: f32) -> f32 {
+        let open_lin = db_to_gain(self.floor_db + GLIDE_WINDOW_DB).max(1.0e-7);
+        let det = (detector.abs() / open_lin).clamp(0.0, 1.0);
+        if det > self.env {
+            self.env = self.att_coeff * self.env + (1.0 - self.att_coeff) * det;
+        } else {
+            self.env = self.fall_coeff * self.env + (1.0 - self.fall_coeff) * det;
+        }
+        let util_norm = (MAP_REST_NORM * (1.0 - self.env)).min(UTILITY_UNITY_NORM);
+        let target_inv = ableton_utility_gain(util_norm);
+        self.g_inv = self.smooth_coeff * self.g_inv + (1.0 - self.smooth_coeff) * target_inv;
+        self.g_inv
+    }
+
+    /// Feeds one detector sample and returns the net linear gain `1 - G_inv`.
     #[inline]
     pub fn process(&mut self, detector: f32) -> f32 {
-        let sample_db = gain_to_db(detector.abs());
-        let coeff = if sample_db > self.env_db {
-            self.att_coeff
-        } else {
-            self.rel_coeff
-        };
-        self.env_db = coeff * self.env_db + (1.0 - coeff) * sample_db;
-
-        let target = db_to_gain(target_gr_db(&self.params, self.env_db));
-        self.gain = self.smooth_coeff * self.gain + (1.0 - self.smooth_coeff) * target;
-        self.gain
+        1.0 - self.process_inv_gain(detector)
     }
 
     pub fn gain(&self) -> f32 {
-        self.gain
+        1.0 - self.g_inv
     }
 }
 
@@ -269,23 +261,24 @@ pub struct LupitDsp {
 
 impl LupitDsp {
     pub fn new(sample_rate: f32) -> Self {
+        let defaults = DspParams::default();
         Self {
             sample_rate,
-            params: DspParams::default(),
+            params: defaults,
             hpf1: [
-                Highpass::new(sample_rate, DspParams::default().sc_hpf_hz),
-                Highpass::new(sample_rate, DspParams::default().sc_hpf_hz),
+                Highpass::new(sample_rate, defaults.sc_hpf_hz),
+                Highpass::new(sample_rate, defaults.sc_hpf_hz),
             ],
             hpf2: [
-                Highpass::new(sample_rate, DspParams::default().sc_hpf_hz),
-                Highpass::new(sample_rate, DspParams::default().sc_hpf_hz),
+                Highpass::new(sample_rate, defaults.sc_hpf_hz),
+                Highpass::new(sample_rate, defaults.sc_hpf_hz),
             ],
             stages1: [Stage::new(sample_rate), Stage::new(sample_rate)],
             stages2: [Stage::new(sample_rate), Stage::new(sample_rate)],
             out_gain: 1.0,
             meter1_db: 0.0,
             meter2_db: 0.0,
-            input_db: 0.0,
+            input_db: SILENCE_DB,
         }
     }
 
@@ -310,7 +303,7 @@ impl LupitDsp {
         }
         self.meter1_db = 0.0;
         self.meter2_db = 0.0;
-        self.input_db = 0.0;
+        self.input_db = SILENCE_DB;
     }
 
     pub fn set_params(&mut self, params: &DspParams) {
@@ -319,10 +312,10 @@ impl LupitDsp {
             hpf.set_cutoff(self.sample_rate, params.sc_hpf_hz);
         }
         for stage in self.stages1.iter_mut() {
-            stage.set_params(params.stage1, self.sample_rate);
+            stage.set_floor_db(params.stage1_db);
         }
         for stage in self.stages2.iter_mut() {
-            stage.set_params(params.stage2, self.sample_rate);
+            stage.set_floor_db(params.stage2_db);
         }
         self.out_gain = db_to_gain(params.output_db);
     }
@@ -367,40 +360,42 @@ impl LupitDsp {
         match right {
             Some(right) => {
                 for (l, r) in left.iter_mut().zip(right.iter_mut()) {
-                    let mut in_l = *l;
-                    let mut in_r = *r;
+                    let in_l = *l;
+                    let in_r = *r;
                     peak = peak.max(in_l.abs()).max(in_r.abs());
 
-                    let (g1l, g1r) = self.detect1(in_l, in_r, &p);
-                    in_l *= g1l;
-                    in_r *= g1r;
+                    // Stage 1: literal dry pass-through + phase-inverted Utility copy
+                    let (inv1l, inv1r) = self.detect1(in_l, in_r, &p);
+                    let mid_l = in_l + (-in_l * inv1l);
+                    let mid_r = in_r + (-in_r * inv1r);
 
-                    let (g2l, g2r) = self.detect2(in_l, in_r, &p);
-                    in_l *= g2l;
-                    in_r *= g2r;
+                    // Stage 2: second phase-inversion pass on the Stage 1 output
+                    let (inv2l, inv2r) = self.detect2(mid_l, mid_r, &p);
+                    let out_l = mid_l + (-mid_l * inv2l);
+                    let out_r = mid_r + (-mid_r * inv2r);
 
-                    *l = in_l * self.out_gain;
-                    *r = in_r * self.out_gain;
+                    *l = out_l * self.out_gain;
+                    *r = out_r * self.out_gain;
 
-                    min1 = min1.min(g1l.min(g1r));
-                    min2 = min2.min(g2l.min(g2r));
+                    min1 = min1.min((1.0 - inv1l).min(1.0 - inv1r));
+                    min2 = min2.min((1.0 - inv2l).min(1.0 - inv2r));
                 }
             }
             None => {
                 for m in left.iter_mut() {
-                    let mut sample = *m;
+                    let sample = *m;
                     peak = peak.max(sample.abs());
 
-                    let g1 = self.detect1(sample, sample, &p).0;
-                    sample *= g1;
+                    let inv1 = self.detect1(sample, sample, &p).0;
+                    let mid = sample + (-sample * inv1);
 
-                    let g2 = self.detect2(sample, sample, &p).0;
-                    sample *= g2;
+                    let inv2 = self.detect2(mid, mid, &p).0;
+                    let out = mid + (-mid * inv2);
 
-                    *m = sample * self.out_gain;
+                    *m = out * self.out_gain;
 
-                    min1 = min1.min(g1);
-                    min2 = min2.min(g2);
+                    min1 = min1.min(1.0 - inv1);
+                    min2 = min2.min(1.0 - inv2);
                 }
             }
         }
@@ -429,10 +424,13 @@ impl LupitDsp {
 fn track(stages: &mut [Stage; 2], det_l: f32, det_r: f32, link: bool) -> (f32, f32) {
     if link {
         let peak = det_l.max(det_r);
-        let gain = stages[0].process(peak);
-        (gain, gain)
+        let inv = stages[0].process_inv_gain(peak);
+        (inv, inv)
     } else {
-        (stages[0].process(det_l), stages[1].process(det_r))
+        (
+            stages[0].process_inv_gain(det_l),
+            stages[1].process_inv_gain(det_r),
+        )
     }
 }
 
@@ -440,106 +438,84 @@ fn track(stages: &mut [Stage; 2], det_l: f32, det_r: f32, link: bool) -> (f32, f
 mod tests {
     use super::*;
 
-    fn settle(params: &StageParams, detector: f32, sample_rate: f32) -> f32 {
+    fn settle(floor_db: f32, detector: f32, sample_rate: f32) -> f32 {
         let mut stage = Stage::new(sample_rate);
-        stage.set_params(*params, sample_rate);
+        stage.set_floor_db(floor_db);
         let mut gain = 1.0;
-        for _ in 0..(sample_rate as usize / 4) {
+        for _ in 0..(sample_rate as usize / 2) {
             gain = stage.process(detector);
         }
         gain
     }
 
     #[test]
-    fn knee_is_continuous_and_non_positive() {
-        let p = StageParams {
-            threshold_db: -30.0,
-            floor_db: -40.0,
-            ratio: 3.0,
-            attack_ms: 1.0,
-            release_ms: 50.0,
-            knee_db: 4.0,
-        };
-        let half = p.knee_db * 0.5;
-        let slope = p.ratio - 1.0;
+    fn curve_is_monotonic_unity_above_window_and_cancels_at_floor() {
+        let floor = -40.0;
+        // Above floor + 28 dB (-12 dB): untouched unity
+        assert!(stage_gr_db(floor, -12.0).abs() < 1e-4);
+        assert!(stage_gr_db(floor, 0.0).abs() < 1e-4);
 
-        let above = target_gr_db(&p, p.threshold_db + half + 1e-3);
-        let below = target_gr_db(&p, p.threshold_db - half);
-        assert!(above.abs() < 1e-4, "above knee must be 0, got {above}");
+        // Mid-glide (+12 dB above floor = -28 dB): gentle musical attenuation
+        let mid = stage_gr_db(floor, -28.0);
         assert!(
-            (below - (-half * slope)).abs() < 1e-3,
-            "below knee must equal the linear branch, got {below}"
+            (-12.0..-5.0).contains(&mid),
+            "expected gentle mid-glide attenuation, got {mid:.2} dB"
         );
 
-        // Both knee edges must join without a step. This is the bug the C++ prototype had:
-        // its knee polynomial was mirrored, so it produced up to +1 dB of *upward* expansion
-        // inside the knee and a 4 dB step at the lower edge.
-        let step = 0.01;
-        let mut previous = target_gr_db(&p, -60.0);
-        let mut db = -60.0;
-        while db < 0.0 {
-            db += step;
-            let gr = target_gr_db(&p, db);
-            let allowed = slope * step + 1e-4;
-            assert!(
-                (gr - previous).abs() <= allowed,
-                "step at {db} dB: {previous} -> {gr} (allowed {allowed})"
-            );
-            previous = gr;
-        }
+        // Below noise floor (-42 dB): full phase cancellation
+        let below = stage_gr_db(floor, -42.0);
+        assert!(
+            below <= -119.0,
+            "expected full phase cancellation below floor, got {below:.2} dB"
+        );
 
-        let mut previous = f32::NEG_INFINITY;
-        for step in 0..=1200 {
-            let db = -60.0 + step as f32 * 0.05;
-            let gr = target_gr_db(&p, db);
+        // Monotonic and non-positive everywhere
+        let mut prev = f32::NEG_INFINITY;
+        for step in 0..=1440 {
+            let db = -72.0 + step as f32 * 0.05;
+            let gr = stage_gr_db(floor, db);
+            assert!(gr <= 1e-5, "positive gain at {db} dB: {gr}");
             assert!(
-                gr <= 1e-6,
-                "gain reduction must never be positive at {db} dB: {gr}"
+                gr >= prev - 1e-5,
+                "non-monotonic at {db} dB: {prev} -> {gr}"
             );
-            assert!(
-                gr >= p.floor_db - 1e-6,
-                "gain reduction must clamp at the floor: {gr}"
-            );
-            assert!(
-                gr >= previous - 1e-6,
-                "curve must rise monotonically towards 0 dB at {db} dB: {previous} -> {gr}"
-            );
-            previous = gr;
-        }
-    }
-
-    #[test]
-    fn floor_clamps_steady_state_gain() {
-        for floor in [-40.0, -18.0, -6.0, -3.0] {
-            let p = StageParams {
-                threshold_db: -20.0,
-                floor_db: floor,
-                ratio: 4.0,
-                attack_ms: 1.0,
-                release_ms: 10.0,
-                knee_db: 0.0,
-            };
-            let gain = settle(&p, 1.0e-5, 48_000.0);
-            let db = gain_to_db(gain);
-            assert!(
-                (db - floor).abs() < 0.6,
-                "floor {floor} dB produced {db} dB of attenuation"
-            );
+            prev = gr;
         }
     }
 
     #[test]
     fn loud_signal_passes_through_unity() {
-        let p = StageParams {
-            threshold_db: -30.0,
-            floor_db: -14.0,
-            ratio: 3.0,
-            attack_ms: 1.0,
-            release_ms: 50.0,
-            knee_db: 4.0,
-        };
-        let gain = settle(&p, 0.5, 48_000.0);
-        assert!((gain_to_db(gain)).abs() < 0.01, "gain {gain}");
+        let gain = settle(-40.0, 0.5, 48_000.0);
+        assert!(gain_to_db(gain).abs() < 0.01, "gain {gain}");
+    }
+
+    #[test]
+    fn quiet_noise_below_floor_cancels_completely() {
+        let gain = settle(-40.0, db_to_gain(-45.0), 48_000.0);
+        let db = gain_to_db(gain);
+        assert!(db < -60.0, "expected deep cancellation below floor, got {db:.2} dB");
+    }
+
+    #[test]
+    fn fast_rise_preserves_word_transients() {
+        let mut stage = Stage::new(48_000.0);
+        stage.set_floor_db(-40.0);
+        // Settle in silence (full cancellation)
+        for _ in 0..24_000 {
+            stage.process(0.0);
+        }
+        assert!(stage.gain() < 0.01);
+
+        // Speech transient hits (-12 dB = 0.25): must open above -1 dB within 5 ms (240 samples)
+        let mut gain = 0.0;
+        for _ in 0..240 {
+            gain = stage.process(0.25);
+        }
+        assert!(
+            gain_to_db(gain) > -1.0,
+            "transient opened too slowly: {:.2} dB after 5 ms",
+            gain_to_db(gain)
+        );
     }
 
     #[test]
@@ -631,19 +607,15 @@ mod tests {
         assert!(peak > 0.95, "1 kHz was attenuated to {peak}");
     }
 
-    /// A 1 kHz tone, `start` samples into an endless wave so consecutive passes stay continuous.
     fn tone(amplitude: f32, start: usize, len: usize, fs: f32) -> Vec<f32> {
         (0..len)
             .map(|i| {
-                // 1 kHz is well above the 90 Hz detector high-pass, so the level survives.
                 let phase = std::f32::consts::TAU * 1_000.0 * (start + i) as f32 / fs;
                 amplitude * phase.sin()
             })
             .collect()
     }
 
-    /// Unlinked detection gives each channel its own gain. The meters must report the worst of the
-    /// two, otherwise a loud left channel masks a quiet, fully expanded right one.
     #[test]
     fn unlinked_right_channel_drives_the_meters() {
         let params = DspParams {
@@ -659,83 +631,51 @@ mod tests {
         let mut meters = (0.0f32, 0.0f32);
         let mut ratios = (0.0f32, 0.0f32);
 
-        // The first block carries the detector's start-up dip, so settle on it and read the meters
-        // from the block after it.
-        for pass in 0..2 {
+        for pass in 0..3 {
             let mut left = tone(loud, pass * len, len, fs);
             let mut right = tone(quiet, pass * len, len, fs);
             let (in_l, in_r) = (left[len - 1], right[len - 1]);
             let mut channels = [&mut left[..], &mut right[..]];
             dsp.process(&mut channels, &params);
-            if pass == 1 {
+            if pass == 2 {
                 meters = (dsp.stage1_gr_db(), dsp.stage2_gr_db());
                 ratios = (left[len - 1] / in_l, right[len - 1] / in_r);
             }
         }
 
         let (g1, g2) = meters;
-        assert!(
-            g1 < -10.0,
-            "stage 1 meter ignored the unlinked right channel: {g1:.2} dB"
-        );
-        assert!(
-            g2 < -5.0,
-            "stage 2 meter ignored the unlinked right channel: {g2:.2} dB"
-        );
-        assert!(
-            ratios.0 > 0.99,
-            "the loud left channel should still pass at unity, got {:.3}",
-            ratios.0
-        );
-        assert!(
-            ratios.1 < 0.2,
-            "the quiet right channel should be expanded towards the floor, got {:.3}",
-            ratios.1
-        );
+        assert!(g1 < -20.0, "stage 1 meter ignored quiet right: {g1:.2} dB");
+        assert!(g2 < -20.0, "stage 2 meter ignored quiet right: {g2:.2} dB");
+        assert!(ratios.0 > 0.99, "loud left altered: {:.3}", ratios.0);
+        assert!(ratios.1 < 0.05, "quiet right not cancelled: {:.3}", ratios.1);
     }
 
-    /// `prepare()` at a rate the instance was not built for must discard every filter and envelope,
-    /// and the coefficients recomputed for that rate must still clamp at the configured floors.
     #[test]
-    fn prepare_at_96k_resets_state_and_keeps_the_floor() {
+    fn prepare_at_96k_resets_state_and_cancels_quiet_signal() {
         let params = DspParams::default();
         let mut dsp = LupitDsp::new(48_000.0);
 
         let mut left = [1.0e-4f32; 4_800];
         let mut right = [1.0e-4f32; 4_800];
-        let mut channels = [&mut left[..], &mut right[..]];
-        dsp.process(&mut channels, &params);
-        assert!(
-            dsp.stage1_gr_db() < -1.0,
-            "the 48 kHz pass should have left reduction in the state"
-        );
+        dsp.process(&mut [&mut left[..], &mut right[..]], &params);
+        assert!(dsp.stage1_gr_db() < -1.0);
 
         dsp.prepare(96_000.0);
-        assert_eq!(dsp.stage1_gr_db(), 0.0, "prepare must clear the meters");
-        assert_eq!(dsp.stage2_gr_db(), 0.0, "prepare must clear the meters");
+        assert_eq!(dsp.stage1_gr_db(), 0.0);
+        assert_eq!(dsp.stage2_gr_db(), 0.0);
 
         let fs = 96_000.0f32;
-        let mut left = [0.0f32; 96_000];
-        let mut right = [0.0f32; 96_000];
-        for (i, (l, r)) in left.iter_mut().zip(right.iter_mut()).enumerate() {
-            let s = 1.0e-4 * (std::f32::consts::TAU * 1_000.0 * i as f32 / fs).sin();
-            *l = s;
-            *r = s;
-        }
-        let mut channels = [&mut left[..], &mut right[..]];
-        dsp.process(&mut channels, &params);
-
-        let g1 = dsp.stage1_gr_db();
-        let g2 = dsp.stage2_gr_db();
+        let len = 48_000;
+        let mut left = tone(1.0e-4, 0, len, fs);
+        let mut right = left.clone();
+        dsp.process(&mut [&mut left[..], &mut right[..]], &params);
+        let tail_rms =
+            (left[len / 2..].iter().map(|v| v * v).sum::<f32>() / (len / 2) as f32).sqrt();
+        let in_rms = 1.0e-4 / std::f32::consts::SQRT_2;
+        let drop_db = gain_to_db(tail_rms / in_rms);
         assert!(
-            (g1 - params.stage1.floor_db).abs() < 0.5,
-            "stage 1 settled at {g1:.2} dB at 96 kHz, expected {:.2} dB",
-            params.stage1.floor_db
-        );
-        assert!(
-            (g2 - params.stage2.floor_db).abs() < 0.5,
-            "stage 2 settled at {g2:.2} dB at 96 kHz, expected {:.2} dB",
-            params.stage2.floor_db
+            drop_db < -60.0,
+            "expected deep cancellation at 96 kHz, got {drop_db:.2} dB"
         );
     }
 }
